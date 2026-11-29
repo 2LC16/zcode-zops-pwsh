@@ -1,6 +1,6 @@
 {
-  "name": "zcode-zops-to-windows",
-  "version": "0.3.9",
+  "name": "zcode-zops-pwsh",
+  "version": "0.3.12",
   "description": "Token-efficient Windows ops toolkit (v0.2.0 toolset): capped file read/grep/tree, smart shell runner, atomic find/replace edit, capped diff, code outline, workspace status, environment doctor and persistent per-workspace notes, file write, multi-file replace, JSON inspect, port owner lookup, local HTTP probe and a usage ledger. ZCode-native alternative to dsh-ops.",
   "description_i18n": {
     "en": "Token-efficient Windows ops toolkit (v0.3.0 toolset): capped file read/grep/tree, smart shell runner with rtk-style output filtering and dangerous-command gate, atomic edit, file write, capped diff, code outline, workspace status, environment doctor, per-workspace notes, multi-file replace, JSON inspect, port owner lookup, local HTTP probe and a usage ledger. ZCode-native alternative to dsh-ops.",
@@ -11,7 +11,7 @@
   },
   "license": "MIT",
   "mcpServers": {
-    "zcode-zops-to-windows": {
+    "zcode-zops-pwsh": {
       "command": "powershell",
       "args": [
         "-NoProfile",

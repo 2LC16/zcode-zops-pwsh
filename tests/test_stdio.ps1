@@ -40,6 +40,15 @@ $cnKeep = [string][char]0x4FDD + [char]0x6301 + [char]0x4E0D + [char]0x53D8
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('zops-test-' + [Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tmp)
+# F1 (round-19): isolate the notes data dir from the real per-user store so
+# the legacy-migration fixture below is deterministic
+$env:ZOPS_DATA_DIR = Join-Path $tmp 'data'
+# R19-1 (round-19): the server cwd becomes $tmp (Set-Location below) so brief
+# walks a controlled tree; the self-junction here must not inflate its count
+$r19j = Join-Path $tmp 'r19j'
+[void][System.IO.Directory]::CreateDirectory($r19j)
+for ($kj = 1; $kj -le 5; $kj++) { [System.IO.File]::WriteAllText((Join-Path $r19j ('jf' + $kj + '.txt')), 'x', (New-Object System.Text.UTF8Encoding($false))) }
+$null = & cmd /c ('mklink /J "' + (Join-Path $r19j 'self') + '" "' + (Join-Path $r19j 'self') + '"')
 $inFile = Join-Path $tmp 'in.jsonl'
 $outFile = Join-Path $tmp 'out.jsonl'
 $errFile = Join-Path $tmp 'err.txt'
@@ -260,6 +269,166 @@ $puaText = 'a' + [string][char]0xE000 + 'b'
 $puaFile = Join-Path $tmp 'pua.txt'
 [System.IO.File]::WriteAllText($puaFile, $puaText, [System.Text.Encoding]::GetEncoding('GB18030'))
 $reqs += (Req 96 'read' @{ path = $puaFile })
+
+# --- 0.4.0 regressions (glob / sampling / dedup / TOON) ---
+# glob: ** spans dirs, bare pattern is root-level only
+[System.IO.File]::WriteAllText((Join-Path $tmp 'g97.txt'), 'glob-root', (New-Object System.Text.UTF8Encoding($false)))
+[void][System.IO.Directory]::CreateDirectory((Join-Path $tmp 'sub97'))
+[System.IO.File]::WriteAllText((Join-Path $tmp 'sub97\nested.txt'), 'glob-nested', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 97 'glob' @{ pattern = '**/*.txt'; path = $tmp; max_entries = 50 })
+$reqs += (Req 98 'glob' @{ pattern = 'g97.txt'; path = $tmp })
+# run: line-aware truncation samples the middle with original line numbers
+$reqs += (Req 99 'run' @{ command = 'for /l %i in (1,1,300) do @(echo line %i & if %i equ 150 echo ERROR disk full)'; shell = 'cmd'; timeout_sec = 20; max_chars = 1400; cwd = $tmp })
+# dedup: identical large run output within 90s -> stub; force bypasses
+$dedupCmd = 'for /l %i in (1,1,200) do @echo padline %i aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+$reqs += (Req 100 'run' @{ command = $dedupCmd; shell = 'cmd'; timeout_sec = 20; cwd = $tmp })
+$reqs += (Req 101 'run' @{ command = $dedupCmd; shell = 'cmd'; timeout_sec = 20; cwd = $tmp })
+$reqs += (Req 102 'run' @{ command = $dedupCmd; shell = 'cmd'; timeout_sec = 20; cwd = $tmp; force = 1 })
+# TOON: uniform array -> lossless table; non-uniform stays JSON
+$toonFile = Join-Path $tmp 'toon.json'
+[System.IO.File]::WriteAllText($toonFile, '{"items":[{"name":"a","input":1,"output":2},{"name":"b","input":3,"output":4},{"name":"c","input":5,"output":6}]}', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 103 'json' @{ path = $toonFile; query = 'items' })
+$toon2File = Join-Path $tmp 'toon2.json'
+[System.IO.File]::WriteAllText($toon2File, '{"items":[{"name":"x","input":1},{"name":"y","input":2,"extra":true}]}', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 104 'json' @{ path = $toon2File; query = 'items' })
+
+# --- 0.4.1 regressions (round-14 audit R14-1..R14-9) ---
+# R14-1: glob mtime sort must survive 80 hashtable rows (newest first)
+$r14dir = Join-Path $tmp 'r14glob'
+[void][System.IO.Directory]::CreateDirectory($r14dir)
+for ($gi = 1; $gi -le 80; $gi++) {
+    $gf = Join-Path $r14dir ('g' + $gi + '.txt')
+    [System.IO.File]::WriteAllText($gf, 'x', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::SetLastWriteTimeUtc($gf, [DateTime]::UtcNow.AddMinutes(-100 + $gi))
+}
+[System.IO.File]::WriteAllText((Join-Path $r14dir 'newest.txt'), 'x', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 105 'glob' @{ pattern = '*'; path = $r14dir; max_entries = 5 })
+# R14-3: decimal values (PS 5.1 parses 1.5 as System.Decimal) keep the TOON table
+$toon3File = Join-Path $tmp 'toon3.json'
+[System.IO.File]::WriteAllText($toon3File, '{"items":[{"name":"a","score":1.5},{"name":"b","score":3},{"name":"c","score":7.25}]}', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 106 'json' @{ path = $toon3File; query = 'items' })
+# R14-4: TOON header keys are CSV-escaped (comma inside a key name)
+$toon4File = Join-Path $tmp 'toon4.json'
+[System.IO.File]::WriteAllText($toon4File, '{"items":[{"name":"a","a,b":1},{"name":"b","a,b":2},{"name":"c","a,b":3}]}', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 107 'json' @{ path = $toon4File; query = 'items' })
+# R14-5: error-dense output must keep sampling (head/tail shrink), not fall
+# back to char truncation. Auditor probe-r14b id15 fixture shape.
+$r14err = '$o=@(); for($i=1;$i -le 60;$i++){ if($i -ge 21 -and $i -le 35){ $o += ("ERROR EK{0:D2} " -f $i) + ("e"*55) } else { $o += ("N{0:D2} " -f $i) + ("n"*60) } }; $o'
+$reqs += (Req 108 'run' @{ command = $r14err; shell = 'powershell'; timeout_sec = 30; max_chars = 1500; cwd = $tmp })
+# R14-6: CRLF output through the char-truncation fallback must not emit CR
+$reqs += (Req 109 'run' @{ command = '("A"*700); ("A"*700); ("A"*700); ("A"*700)'; shell = 'powershell'; timeout_sec = 30; max_chars = 1000; cwd = $tmp })
+# R14-7: a self-referencing junction must not pollute the glob scan
+$jtDir = Join-Path $tmp 'r14jt'
+[void][System.IO.Directory]::CreateDirectory($jtDir)
+[System.IO.File]::WriteAllText((Join-Path $jtDir 'jt.txt'), 'x', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 110 'run' @{ command = 'mklink /J "' + (Join-Path $jtDir 'self') + '" "' + (Join-Path $jtDir 'self') + '"'; shell = 'cmd'; timeout_sec = 20; cwd = $tmp })
+$reqs += (Req 111 'glob' @{ pattern = '**/*'; path = $jtDir; max_entries = 200 })
+# R14-8: larger max_chars is a fresh dedup key, not a stub
+$reqs += (Req 112 'run' @{ command = $dedupCmd; shell = 'cmd'; timeout_sec = 20; cwd = $tmp; max_chars = 12000 })
+
+# --- 0.4.2 regressions (round-16 audit R16-1..R16-3) ---
+# R16-1: keep-alive stub that holds the connection open (never closes);
+# two sequential http calls must both return 200. The stub runs as its own
+# process so the suite stays single-threaded.
+# O-1: no bind-probe TOCTOU - write the stub once, then try real stub binds
+# in order and keep the first port where the stub actually reports
+# 'listening'; on a bind clash (parallel suite instance) move to the next.
+$r16port = 0
+$stubProc = $null
+$stubFile = Join-Path $tmp 'stub-http-ka.ps1'
+$stubBody = @'
+param([int]$Port, [string]$OutFile)
+$l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+try { $l.Start(); [System.IO.File]::WriteAllText($OutFile, 'listening') } catch { [System.IO.File]::WriteAllText($OutFile, 'bind-failed'); exit 1 }
+$client = $null
+$stream = $null
+$served = 0
+$deadline = [DateTime]::UtcNow.AddSeconds(90)
+while ($served -lt 2 -and [DateTime]::UtcNow -lt $deadline) {
+    if ($null -eq $client) {
+        if (-not $l.Pending()) { Start-Sleep -Milliseconds 50; continue }
+        $client = $l.AcceptTcpClient()
+        $client.NoDelay = $true
+        $stream = $client.GetStream()
+    }
+    $buf = New-Object byte[] 8192
+    $head = ''
+    $rsw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $head.Contains([string][char]13 + [string][char]10 + [string][char]13 + [string][char]10) -and $rsw.Elapsed.TotalSeconds -lt 15) {
+        if ($stream.DataAvailable) { $n = $stream.Read($buf, 0, $buf.Length); if ($n -gt 0) { $head += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) } }
+        else { Start-Sleep -Milliseconds 20 }
+    }
+    $crlf2 = [string][char]13 + [string][char]10
+    $respText = 'HTTP/1.1 200 OK' + $crlf2 + 'Content-Length: 2' + $crlf2 + 'Connection: keep-alive' + $crlf2 + $crlf2 + 'ok'
+    $rb = [System.Text.Encoding]::ASCII.GetBytes($respText)
+    $stream.Write($rb, 0, $rb.Length)
+    $stream.Flush()
+    $served++
+}
+[System.IO.File]::WriteAllText($OutFile, 'served=' + $served)
+'@
+[System.IO.File]::WriteAllText($stubFile, $stubBody, (New-Object System.Text.UTF8Encoding($false)))
+for ($pp = 47900; $pp -lt 47940 -and $r16port -eq 0; $pp++) {
+    $stubOut = Join-Path $tmp ('stub-http-out-' + $pp + '.txt')
+    $stubProc = Start-Process powershell -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $stubFile + '" -Port ' + $pp + ' -OutFile "' + $stubOut + '"') -PassThru -WindowStyle Hidden
+    $listening = $false
+    for ($w = 0; $w -lt 24; $w++) {
+        if ([System.IO.File]::Exists($stubOut)) { $listening = ([System.IO.File]::ReadAllText($stubOut) -eq 'listening'); break }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($listening) { $r16port = $pp } else { try { if ($null -ne $stubProc -and -not $stubProc.HasExited) { $stubProc.Kill() } } catch {} }
+}
+if ($r16port -gt 0) {
+    Write-Output ('[suite] keep-alive stub listening on port ' + $r16port)
+    $reqs += (Req 113 'http' @{ url = 'http://127.0.0.1:' + $r16port + '/r16a'; timeout_sec = 8 })
+    $reqs += (Req 114 'http' @{ url = 'http://127.0.0.1:' + $r16port + '/r16b'; timeout_sec = 8 })
+} else {
+    Write-Output '[suite] no stub bind succeeded, R16-1 http asserts skipped'
+}
+
+# --- 0.3.11 regressions (polish round: O-1 retry above, P-1..P-4) ---
+# P-1: glob show_hidden opt-out (default true keeps existing behavior)
+$r18dir = Join-Path $tmp 'r18hid'
+[void][System.IO.Directory]::CreateDirectory($r18dir)
+[System.IO.File]::WriteAllText((Join-Path $r18dir 'v.txt'), 'x', (New-Object System.Text.UTF8Encoding($false)))
+$r18hid = Join-Path $r18dir 'h.txt'
+[System.IO.File]::WriteAllText($r18hid, 'x', (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::SetAttributes($r18hid, [System.IO.FileAttributes]::Hidden)
+$reqs += (Req 115 'glob' @{ pattern = '*'; path = $r18dir; max_entries = 50; show_hidden = 'false' })
+$reqs += (Req 116 'glob' @{ pattern = '*'; path = $r18dir; max_entries = 50 })
+# P-2: lone CR must be normalized (previously only CRLF pairs were)
+$reqs += (Req 117 'run' @{ command = 'Write-Output ("x" + [string][char]13 + "y"); Write-Output "z-tail"'; shell = 'powershell'; timeout_sec = 30; cwd = $tmp })
+# P-2: short output under budget goes through the direct path - no raw CRLF
+$reqs += (Req 118 'run' @{ command = '("A"*100); ("B"*100)'; shell = 'powershell'; timeout_sec = 30; cwd = $tmp })
+
+# --- 0.3.12 features (round-19: F1 notes v2 / F2 dedup replay / F3 brief) ---
+# F1: legacy migration fired on the first notes call (req 12); set overwrites
+# the migrated 'alpha' (legacy value 'AAA', 3 chars)
+$reqs += (Req 119 'notes' @{ action = 'set'; key = 'alpha'; value = 'NEW-ALPHA' })
+$reqs += (Req 120 'notes' @{ action = 'list' })
+$reqs += (Req 121 'notes' @{ action = 'get'; key = 'alpha' })
+$reqs += (Req 122 'notes' @{ action = 'get'; key = 'beta' })
+$reqs += (Req 123 'notes' @{ action = 'set'; key = 'alpha'; value = 'SECOND-ALPHA' })
+$reqs += (Req 124 'notes' @{ action = 'set'; key = 'a/b'; value = 'x' })
+$reqs += (Req 125 'notes' @{ action = 'set'; key = 'big'; value = $r19big })
+$reqs += (Req 126 'notes' @{ action = 'delete'; key = 'alpha' })
+# F3: brief fits the default 4000 budget and a deliberately small one
+$reqs += (Req 127 'brief' @{})
+$reqs += (Req 128 'brief' @{ max_chars = 700 })
+# R19-1: brief walks the (controlled) server cwd - the r19j self-junction
+# must not inflate its file count
+$reqs += (Req 129 'brief' @{})
+# server cwd = $tmp from here on: notes hash and the brief walk are all
+# relative to the controlled fixture tree
+Set-Location $tmp
+# F1 migration fixture: a v1 legacy JSON store with two notes, at the exact
+# path Get-NotesLegacyFile computes for the server cwd (= $tmp)
+$r19Sha = [System.Security.Cryptography.SHA1]::Create()
+$r19hex = ([BitConverter]::ToString($r19Sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(((Get-Location).Path).ToLowerInvariant()))) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+$r19notes = Join-Path (Join-Path $env:ZOPS_DATA_DIR 'notes') $r19hex
+[void][System.IO.Directory]::CreateDirectory($r19notes)
+[System.IO.File]::WriteAllText((Join-Path (Join-Path $env:ZOPS_DATA_DIR 'notes') ($r19hex + '.json')), '{"v":1,"notes":{"alpha":"AAA","beta":"BETA-CONTENT-XYZ"}}', (New-Object System.Text.UTF8Encoding($false)))
+$r19big = 'x' * 8000
 [System.IO.File]::WriteAllLines($inFile, $reqs, (New-Object System.Text.UTF8Encoding($false)))
 
 # --- run the server (stdin/stdout/stderr via file redirect; deterministic) ---
@@ -311,10 +480,10 @@ function Assert([string]$name, [bool]$cond, [string]$detail) {
 }
 
 # --- assertions ---
- Assert 'initialize version 0.3.9' ($resp[1].result.serverInfo.version -eq '0.3.9') ([string]$resp[1].result.serverInfo.version)
+ Assert 'initialize version 0.3.12' ($resp[1].result.serverInfo.version -eq '0.3.12') ([string]$resp[1].result.serverInfo.version)
 $names = @($resp[2].result.tools | ForEach-Object { $_.name })
-    Assert 'tools/list has 16 tools' ($names.Count -eq 16) ('got: ' + ($names -join ','))
-    $need = @('read','grep','tree','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats')
+    Assert 'tools/list has 18 tools' ($names.Count -eq 18) ('got: ' + ($names -join ','))
+    $need = @('read','grep','tree','glob','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats','brief')
 $missing = @($need | Where-Object { $names -notcontains $_ })
 Assert 'all expected tool names' ($missing.Count -eq 0) ('missing: ' + ($missing -join ','))
 
@@ -513,6 +682,115 @@ Assert 'F2 GB18030 four-byte symbol decodes correctly' ([string]$t95 -match [str
 $t96 = Get-RespText 96
 Assert 'F2 GB18030 PUA char decodes correctly' ([string]$t96 -match $puaText) ([string]$t96)
 
+# --- 0.4.0 regressions (glob / sampling / dedup / TOON) ---
+$t97 = Get-RespText 97
+Assert 'glob ** spans dirs' ((([string]$t97).Contains('g97.txt')) -and (([string]$t97).Contains('sub97\nested.txt'))) ([string]$t97)
+Assert 'glob header format' ([string]$t97 -match 'match\(es\) for \*\*/\*\.txt') ([string]$t97)
+$t98 = Get-RespText 98
+Assert 'glob bare pattern root-only' (([string]$t98.Contains('g97.txt')) -and ([string]$t98 -notmatch 'nested')) ([string]$t98)
+$t99 = Get-RespText 99
+Assert 'run middle sampled note' (([string]$t99).Contains('middle sampled')) ([string]$t99)
+Assert 'run sampling has L numbers' ([string]$t99 -match 'L\d+:') ([string]$t99)
+Assert 'run error line kept with number' (([string]$t99).Contains('ERROR disk full')) ([string]$t99)
+$t100 = Get-RespText 100
+$t101 = Get-RespText 101
+Assert 'dedup second identical run -> replay' ((([string]$t101).Contains('[zops:dedup] replayed cached output')) -and (([string]$t101).Contains('padline 200'))) ([string]$t101)
+$t102 = Get-RespText 102
+Assert 'dedup force bypasses' (([string]$t102.Contains('padline 200')) -and ([string]$t102 -notmatch 'zops:dedup')) ([string]$t102)
+$t103 = Get-RespText 103
+Assert 'TOON uniform array table' ((([string]$t103).Contains('TOON lossless')) -and (([string]$t103).Contains('{name,input,output}')) -and (([string]$t103).Contains('a,1,2'))) ([string]$t103)
+$t104 = Get-RespText 104
+Assert 'TOON non-uniform stays JSON' (([string]$t104 -notmatch 'TOON') -and ([string]$t104 -match '\{')) ([string]$t104)
+
+# --- 0.4.1 regressions (round-14 audit R14-1..R14-9) ---
+$t105 = Get-RespText 105
+Assert 'R14-1 glob newest-first (hashtable sort)' ([string]$t105 -match '(?m)^newest\.txt') ([string]$t105)
+Assert 'R14-2 sampling footer has no TAB' ([string]$t99 -notmatch "`t") '[t99 footer]'
+$t106 = Get-RespText 106
+Assert 'R14-3 TOON accepts decimal values' ([string]$t106 -match 'TOON lossless') ([string]$t106)
+$t107 = Get-RespText 107
+Assert 'R14-4 TOON header keys CSV-escaped' ([string]$t107 -match '"a,b"') ([string]$t107)
+$t108 = Get-RespText 108
+Assert 'R14-5 error-dense output still samples' (([string]$t108 -match 'middle sampled') -and ([string]$t108 -match 'ERROR') -and ([string]$t108 -match 'L\d+:')) ([string]$t108)
+$t109 = Get-RespText 109
+Assert 'R14-6 CRLF fallback emits no CR' ([string]$t109 -notmatch "`r") ([string]$t109)
+$t111 = Get-RespText 111
+Assert 'R14-7 junction loop skipped by glob' (([string]$t111 -match 'jt\.txt') -and ([string]$t111 -notmatch 'self\\')) ([string]$t111)
+$t112 = Get-RespText 112
+Assert 'R14-8 larger budget is a fresh dedup key' (([string]$t112 -notmatch 'zops:dedup') -and ([string]$t112 -match 'padline 200')) ([string]$t112)
+Assert 'R14-9 tail window covers last real line' ([string]$t99 -match 'line 300') '[t99 tail]'
+
+# --- 0.4.2 regressions (round-16 audit R16-1..R16-3) ---
+if ($r16port -gt 0) {
+    $t113 = Get-RespText 113
+    $t114 = Get-RespText 114
+    Assert 'R16-1 keep-alive stub call 1 -> 200' ([string]$t113 -match 'status: 200') ([string]$t113)
+    Assert 'R16-1 keep-alive stub call 2 -> 200 (no timeout spike)' ([string]$t114 -match 'status: 200') ([string]$t114)
+    if ($null -ne $stubProc -and -not $stubProc.HasExited) { try { $stubProc.Kill() } catch {} }
+} else {
+    Write-Output 'SKIP  R16-1 stub unavailable (no free loopback port)'
+}
+$readmeEn = [System.IO.File]::ReadAllText((Join-Path (Join-Path $PSScriptRoot '..') 'README.md'))
+$readmeZh = [System.IO.File]::ReadAllText((Join-Path (Join-Path $PSScriptRoot '..') 'README.zh-CN.md'))
+Assert 'notes description shows per-file store + 8000 cap' ((($outText -match 'one markdown file per note') -and ($outText -match 'value max 8000 chars')) -and (($outText -notmatch '64KB') -and ($readmeEn.Contains('8000 chars each')) -and ($readmeZh.Contains('8000')))) 'notes v2 contract not reflected in tools/list or READMEs'
+Assert 'R16-3 UA version not hardcoded 0.3' (-not ([System.IO.File]::ReadAllText($server).Contains('zops-http/0.3'))) 'zops-http/0.3 literal still present'
+
+# --- 0.3.11 regressions (polish round P-1..P-4) ---
+$t115 = Get-RespText 115
+Assert 'P-1 glob show_hidden:false excludes hidden' (([string]$t115 -match 'v\.txt') -and ([string]$t115 -notmatch 'h\.txt')) ([string]$t115)
+$t116 = Get-RespText 116
+Assert 'P-1 glob default includes hidden' ([string]$t116 -match 'h\.txt') ([string]$t116)
+$t117 = Get-RespText 117
+Assert 'P-2 lone CR normalized in run output' ([string]$t117 -notmatch "`r") ([string]$t117)
+$t118 = Get-RespText 118
+Assert 'P-2 passthrough output has no CRLF' ([string]$t118 -notmatch "`r") ([string]$t118)
+$footerN = '?'
+if ([string]$t108 -match 'error lines kept \((\d+)\)') { $footerN = $Matches[1] }
+$errVisible = [regex]::Matches([string]$t108, 'L\d+: ERROR').Count
+Assert 'P-3 footer kept-count equals displayed error lines' (($footerN -ne '?') -and ([int]$footerN -eq $errVisible) -and ($errVisible -ge 10)) ('footer: ' + $footerN + ', visible: ' + $errVisible)
+# zh phrase built from codepoints - this file must stay pure ASCII
+$zhIc = [string][char]0x4E0D + [char]0x533A + [char]0x5206 + [char]0x5927 + [char]0x5C0F + [char]0x5199
+Assert 'P-4 replace IgnoreCase documented' (($outText -match 'case-insensitive \(fixed since 0\.3\.0') -and ($readmeEn.Contains('case-insensitive')) -and ($readmeZh.Contains($zhIc))) 'replace IgnoreCase not documented'
+
+# --- 0.3.12 feature regressions (round-19 F1-F3) ---
+Assert 'F1 legacy migration on first notes call' ([string](Get-RespText 12) -match 'migrated 2 notes from legacy store') ([string](Get-RespText 12))
+$t119 = Get-RespText 119
+Assert 'F1 set overwrote existing (audit line)' ([string]$t119 -match 'overwrote existing note \(3 chars\)') ([string]$t119)
+$t120 = Get-RespText 120
+Assert 'F1 list names only (migration not repeated)' (((([string]$t120 -match '- alpha \(') -and ([string]$t120 -match '- beta \(')) -and ([string]$t120 -notmatch 'BETA-CONTENT')) -and ([string]$t120 -notmatch 'migrated')) ([string]$t120)
+$t121 = Get-RespText 121
+Assert 'F1 get overwritten value' ([string]$t121 -match 'NEW-ALPHA') ([string]$t121)
+$t122 = Get-RespText 122
+Assert 'F1 get migrated content' ([string]$t122 -match 'BETA-CONTENT-XYZ') ([string]$t122)
+$r19bak = Join-Path $r19notes 'alpha.bak'
+$bakOk = ([System.IO.File]::Exists($r19bak)) -and (([System.IO.File]::ReadAllText($r19bak)) -eq 'SECOND-ALPHA')
+$t126 = Get-RespText 126
+Assert 'F1 delete keeps .bak + audit line' (([string]$t126 -match 'deleted existing note') -and $bakOk) ([string]$t126)
+Assert 'F1 path-separator key -> isError' ($resp[124].result.isError -eq $true) (Get-RespText 124)
+Assert 'F1 8000-char value writable' ($resp[125].result.isError -eq $false) (Get-RespText 125)
+$t127 = Get-RespText 127
+Assert 'F3 brief fits default budget' (((([string]$t127).Length -le 4000) -and ([string]$t127 -match '\[zops:brief\]')) -and ([string]$t127 -match 'git: ')) ('len: ' + ([string]$t127).Length)
+$t128 = Get-RespText 128
+Assert 'F3 brief never exceeds small budget' (((([string]$t128).Length -le 700) -and ([string]$t128 -match '\[zops:brief\]'))) ('len: ' + ([string]$t128).Length)
+Assert 'F3 tools/list has brief (18 tools)' (($names.Count -eq 18) -and ($names -contains 'brief')) ('count: ' + $names.Count)
+# R19-1 oracle: real file count of $tmp (no reparse descent), excluding files
+# created after the brief calls ran (none - server only appends the ledger)
+$r19Exp = 0
+$r19stk = New-Object System.Collections.Stack
+$r19stk.Push($tmp)
+while ($r19stk.Count -gt 0) {
+    $r19d = $r19stk.Pop()
+    foreach ($r19e in @(Get-ChildItem -LiteralPath $r19d -Force -ErrorAction SilentlyContinue)) {
+        if ($r19e.PSIsContainer) {
+            if (([int]$r19e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0) { $r19stk.Push($r19e.FullName) }
+        } else { $r19Exp++ }
+    }
+}
+$t129 = Get-RespText 129
+$r19fc = if ([string]$t129 -match 'files: (\d+)') { [int]$Matches[1] } else { -1 }
+Assert 'R19-1 brief files count excludes junction loops' (($r19fc -ge 0) -and ($r19fc -eq $r19Exp)) ('brief: ' + $r19fc + ', real: ' + $r19Exp)
+
+Set-Location ([System.IO.Path]::GetTempPath())
 if ($fail -gt 0) {
     Write-Output ''
     Write-Output '--- server stderr ---'

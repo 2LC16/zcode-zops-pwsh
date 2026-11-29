@@ -1,12 +1,12 @@
-# zcode-zops to Windows — token-efficient Windows ops toolkit for ZCode
+# zops — token-efficient Windows ops toolkit for ZCode
 
 A single-file PowerShell MCP plugin that gives ZCode agents **16 token-saving tools** for everyday work on Windows: capped file reads, code search, atomic edits, smart command output filtering, secret masking, and more. Every output is budgeted; every failure is honest.
 
-> ~60–90% of an agent's token spend is raw command output and file dumps. zcode-zops caps and cleans all of it.
+> ~60–90% of an agent's token spend is raw command output and file dumps. zops caps and cleans all of it.
 
 ## Why
 
-AI coding agents burn most of their tokens on things that are not the task: full file dumps, verbose build logs, 40-line `git status` output, and re-reading files they already edited. zcode-zops replaces those calls with budgeted, structured, encoding-aware equivalents.
+AI coding agents burn most of their tokens on things that are not the task: full file dumps, verbose build logs, 40-line `git status` output, and re-reading files they already edited. zops replaces those calls with budgeted, structured, encoding-aware equivalents.
 
 ## Requirements
 
@@ -16,19 +16,9 @@ AI coding agents burn most of their tokens on things that are not the task: full
 
 ## Install
 
-### Option A — marketplace (recommended)
+### Option A — plugin marketplace
 
-This repo ships its own marketplace catalog ([`marketplace.json`](./marketplace.json)), served straight from GitHub. In ZCode:
-
-1. Open the plugin marketplace page → gear icon → **Marketplace Sources / 市场源** → add a source by URL:
-
-   ```
-   https://raw.githubusercontent.com/2LC16/zcode-zops-to-windows/main/marketplace.json
-   ```
-
-2. Refresh, install **`zcode-zops-to-windows@2lc16-plugins`**, restart ZCode.
-
-The catalog points at [`dist/plugin.zip`](./dist/plugin.zip) (pinned by `sha256`), so installation does not require cloning this repo. The same bytes are attached to the [v0.3.9 release](https://github.com/2LC16/zcode-zops-to-windows/releases/tag/v0.3.9) when the upload host is reachable.
+If your ZCode marketplace lists `zops@dev-zops`, install it there and restart ZCode.
 
 ### Option B — manual
 
@@ -36,45 +26,36 @@ The catalog points at [`dist/plugin.zip`](./dist/plugin.zip) (pinned by `sha256`
 2. Copy the whole folder into your ZCode plugin cache:
 
 ```
-C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zcode-zops-to-windows\<version>\
+C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 ```
 
 3. Enable it in `C:\Users\<you>\.zcode\cli\config.json`:
 
 ```json
-"plugins": { "enabledPlugins": { "zcode-zops-to-windows@2lc16-plugins": true } }
+"plugins": { "enabledPlugins": { "zops@dev-zops": true } }
 ```
 
 4. Restart ZCode. Done — the MCP server spawns automatically.
 
-5. **Recommended** — tell your agent to actually reach for the tools. Generic "prefer efficient tools" wording was measured to change little; a concrete block with explicit exclusions works better. Append to your global `AGENTS.md` (`~/.zcode/AGENTS.md`) or the project's:
-
-````markdown
-## zcode-zops — use these by default
-- Read files with `read` (paged / `tail` / char budget) instead of `cat` / `type`; search with `grep`; survey a tree with `tree` / `outline` / `status`; inspect JSON with `json`.
-- Edit with `edit` (atomic find/replace + `expected_count`) and verify with `diff` — never read a whole file just to rewrite it. Create files with `write`.
-- Run commands through `run` (always `smart: true` when output can exceed ~6000 chars); dangerous commands need an explicit `confirm: true`.
-- Persist cross-turn findings in `notes` so they survive context compaction.
-- Fall back to native tools when: a task must outlive the ~30 s per-call host cap (builds, downloads — use the session's background shell), a tiny file reads in one go, an action needs an interactive editor panel, or a tool errors twice in a row.
-````
-
-## The 16 tools
+## The 17 tools
 
 | Tool | What it does |
 |---|---|
 | `read` | Paged file reads (offset/limit/tail), char-budgeted, auto-detects UTF-8/BOM/UTF-16/GB18030 |
-| `grep` | Regex search across files/dirs, capped matches, secret masking |
+| `grep` | Regex search across files/dirs, capped matches, secret masking, 90s cross-turn dedup (`force` bypasses) |
 | `tree` | Directory tree with depth/entry caps, skips node_modules/.git/... |
-| `run` | Shell runner (cmd/PowerShell/pwsh/bash): capped output, timeout kill, optional rtk-style `smart` filtering, dangerous-command gate, secret masking |
+| `glob` | File-name glob enumeration (`**/*.ps1`, `src/**/*.ts`): flat path list, newest first, capped |
+| `run` | Shell runner (cmd/PowerShell/pwsh/bash): capped output with line-number-sampled middle, timeout tree-kill, rtk-style `smart` filtering, dangerous-command gate, secret masking, 90s cross-turn dedup (`force` bypasses) |
 | `edit` | Atomic find/replace with `expected_count` guard — 0 hits or mismatch = error, nothing written |
 | `write` | Create new files with explicit encoding (complements `edit`) |
 | `diff` | Capped two-file diff via git, coarse fallback without |
 | `outline` | Code skeleton scan: def/class/fn/interface per language, file or dir |
 | `status` | One-call workspace snapshot: git, file totals, largest files, big logs, disk |
 | `doctor` | Environment health: shells, python/git/node, disk, temp, encoding notes |
-| `notes` | Per-workspace persistent scratchpad — key findings survive compaction |
-| `replace` | Multi-file regex replace: dry-run by default, `apply` + `expected_files` writes |
-| `json` | JSON validate/inspect: structure summary or dot-path query |
+| `notes` | Per-workspace scratchpad — one markdown file per note, names-only list (pull content with `get`); 50 notes max, 8000 chars each, rolling `.bak` on set/delete |
+| `brief` | One-shot session-start context pack: git snapshot, file totals + largest, mini tree, entry outlines, notes index, mini doctor — call it first in a new session |
+| `replace` | Multi-file regex replace: dry-run by default, `apply` + `expected_files` writes; regex matching is case-insensitive |
+| `json` | JSON validate/inspect: structure summary, dot-path query, TOON-style lossless tables for uniform arrays |
 | `port` | Port → PID → process name; optional kill with confirm |
 | `http` | Local-capable structured HTTP probe (status/duration/size/body) |
 | `stats` | The ledger: calls, output chars, estimated tokens (~chars/4), per tool/day |
@@ -107,6 +88,7 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zcode-zops-to-windows\<ver
 - A BOM-less UTF-16 file that is pure CJK with no ASCII byte at all decodes as GB18030 (the two byte structures are identical; the more common encoding wins). A BOM-less UTF-16 byte stream that happens to be valid GB18030 (C1/PUA four-byte ranges) also decodes as GB18030.
 - Text files whose first bytes look like a known binary signature (MZ/PK/GIF/RIFF/PDF/gzip/7z/ELF/JPEG/PNG) are skipped by `grep`/`replace` as binary.
 - `replace` patterns match per UTF-16 code unit — an astral character (emoji, CJK Ext-B) is two units, so wide patterns like `\S` replace it with two characters; use the literal surrogate pair to replace it whole.
+- `run`/`grep` dedup identical large outputs (≥1024 chars) within 90 seconds as a stub pointing at the earlier result; `force: true` bypasses. The dedup map lives in the server process, so it spans turns in a live session but never triggers across separate stdio spawns.
 
 ## Testing
 
@@ -114,7 +96,7 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zcode-zops-to-windows\<ver
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 ```
 
-100 end-to-end assertions over stdio JSON-RPC (all 16 tools + error paths + encoding round-trips). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes.
+110 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes.
 
 ## Credits
 

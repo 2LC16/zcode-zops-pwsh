@@ -7,13 +7,17 @@
 $ErrorActionPreference = 'Stop'
 
 $script:ServerName = 'zops'
-    $script:ServerVersion = '0.3.9'
+    $script:ServerVersion = '0.3.12'
 $script:DefaultProtocol = '2024-11-05'
 $script:MaxFileBytes = 50MB
 $script:MaxGrepFileBytes = 20MB
 $script:MaxGrepFiles = 5000
 $script:MaxLineChars = 2000
 $script:MaxMatchChars = 500
+# v0.4.0 cross-turn dedup: in-process map of recent large-output fingerprints.
+# The live MCP process is long-lived, so this spans turns; stdio probe spawns
+# start fresh and simply never trigger it.
+$script:dedupCache = @{}
 
 # ---------- UTF-8 stdio (bypasses console codepage entirely) ----------
 $script:StdIn = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
@@ -366,10 +370,12 @@ function Invoke-ToolGrep($toolArgs) {
     $rawPattern = Get-ArgString $toolArgs 'pattern'
     if ($rawPattern -eq '') { throw 'pattern is required' }
     $noMask = Get-ArgBool $toolArgs 'raw' $false
+    $force = Get-ArgBool $toolArgs 'force' $false  # v0.4.0: bypass the cross-turn dedup stub
     $pattern = $rawPattern
     if (Get-ArgBool $toolArgs 'plain' $false) { $pattern = [regex]::Escape($pattern) }
     $opts = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
-    if (Get-ArgBool $toolArgs 'ignore_case' $false) { $opts = $opts -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase }
+    $ignoreCase = Get-ArgBool $toolArgs 'ignore_case' $false
+    if ($ignoreCase) { $opts = $opts -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase }
     try {
         $rx = New-Object System.Text.RegularExpressions.Regex($pattern, $opts)
     } catch {
@@ -430,7 +436,32 @@ function Invoke-ToolGrep($toolArgs) {
         }
     }
     if ($count -eq 0) { [void]$sb.Append("no matches | $scanned files scanned, $skipped skipped") }
-    return $sb.ToString().TrimEnd()
+    # v0.4.0 cross-turn dedup (same contract as run): identical large output from
+    # the same search within 90s becomes a stub; force:true bypasses.
+    $finalText = $sb.ToString().TrimEnd()
+    if (-not $force -and $count -gt 0 -and $finalText.Length -ge 1024) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashInput = [System.Text.Encoding]::UTF8.GetBytes('grep|' + $root + '|' + $pattern + '|' + $include + '|' + $ignoreCase + '|' + $maxResults)
+            $key = ([System.BitConverter]::ToString($sha.ComputeHash($hashInput))).Replace('-', '').ToLowerInvariant()
+        } finally { try { $sha.Dispose() } catch {} }
+        $now = [DateTime]::UtcNow
+        # F2 (0.3.12): replay the cached output on a hit (same contract as run).
+        if ($script:dedupCache.ContainsKey($key)) {
+            $age = [Math]::Round(($now - $script:dedupCache[$key].t).TotalSeconds)
+            if ($age -le 90) {
+                return "[zops:dedup] replayed cached output (${age}s old; force:true to re-run)`n" + $script:dedupCache[$key].out
+            }
+        }
+        $script:dedupCache[$key] = @{ t = $now; out = $finalText }
+        if ($script:dedupCache.Count -gt 100) {
+            $oldestKey = $null
+            $oldestT = [DateTime]::MaxValue
+            foreach ($k2 in $script:dedupCache.Keys) { if ($script:dedupCache[$k2].t -lt $oldestT) { $oldestT = $script:dedupCache[$k2].t; $oldestKey = $k2 } }
+            if ($oldestKey) { $script:dedupCache.Remove($oldestKey) }
+        }
+    }
+    return $finalText
 }
 
 # ---------- tool: tree ----------
@@ -715,6 +746,7 @@ function Invoke-ToolRun($toolArgs) {
     if (-not [System.IO.Directory]::Exists($cwd)) { $cwd = (Get-Location).Path }
     $smart = Get-ArgBool $toolArgs 'smart' $false
     $rawOut = Get-ArgBool $toolArgs 'raw' $false
+    $force = Get-ArgBool $toolArgs 'force' $false  # v0.4.0: bypass the cross-turn dedup stub
 
     # dangerous-command gate (safety-net idea): refuse until confirm:true
     # F4 (round8): evaluate confirm unconditionally so a malformed value errors
@@ -846,14 +878,116 @@ function Invoke-ToolRun($toolArgs) {
             foreach ($ln in @($stderrText -replace "`r`n", "`n" -split "`n")) { $body += '[stderr] ' + $ln + "`n" }
         }
         if ($body -eq '') { $body = "(no output)`n" }
+        # P-2: normalize CRLF pairs and lone CR to LF once, before any
+        # truncation path or JSON encoding - raw CR must never reach the
+        # model through either the pass-through or the sampled body.
+        $body = $body -replace "`r`n", "`n"
+        $body = $body -replace "`r", "`n"
         if ($body.Length -gt $maxChars) {
-            $head = [Math]::Floor($maxChars * 0.6)
-            $tailN = $maxChars - $head - 80
-            $omitted = $body.Length - $head - $tailN
-            $body = $body.Substring(0, $head) + "`n[zops] ... $omitted chars omitted (raise max_chars or reduce output) ...`n" + $body.Substring($body.Length - $tailN)
+            # v0.4.0: line-aware truncation. Long line-shaped output gets a
+            # step-sampled middle with original line numbers (L<n>) and forced
+            # error-line keeps, so any section can be re-fetched precisely
+            # instead of re-running the command. Non-line-shaped or short-line
+            # output keeps the old char-based head/tail window.
+            # (R14-6 normalization now happens above, before the truncation
+            # branch, covering the pass-through path too - P-2.)
+            $lLines = @($body -split "`n")
+            # R14-9: the trailing newline leaves one empty tail element; drop
+            # only that one (interior empty lines are content, not artifacts).
+            if ($lLines.Count -gt 1 -and $lLines[$lLines.Count - 1] -eq '') { $lLines = @($lLines[0..($lLines.Count - 2)]) }
+            $sampled = $false
+            $candidate = $null
+            if ($lLines.Count -ge 40) {
+                $budget = $maxChars * 1.35
+                $headLines = [Math]::Max(8, [Math]::Min(24, [Math]::Floor($maxChars / 160)))
+                $tailLines = [Math]::Min(10, [Math]::Floor($lLines.Count * 0.15))
+                if (($headLines + $tailLines) -ge $lLines.Count) {
+                    $headLines = [Math]::Floor($lLines.Count / 2)
+                    $tailLines = $lLines.Count - $headLines
+                }
+                # R14-5: forced error keeps are outside the head/tail budget,
+                # so error-dense output could blow the 1.35 guardrail and drop
+                # to char truncation, losing every error line. Shrink head and
+                # tail instead of giving up; the guardrail stays as the final
+                # fallback when even the minimal windows cannot fit.
+                while ($true) {
+                    $midStart = $headLines
+                    $midEnd = $lLines.Count - $tailLines - 1
+                    $midCount = $midEnd - $midStart + 1
+                    $candidate = $null
+                    if ($midCount -gt 0) {
+                        $step = [Math]::Max(1, [Math]::Ceiling($midCount / [Math]::Max(1, [Math]::Floor(($maxChars * 0.35) / 120))))
+                        $sb2 = New-Object System.Text.StringBuilder
+                        for ($i = 0; $i -lt $headLines; $i++) { [void]$sb2.Append([string]$lLines[$i] + "`n") }
+                        # P-3: errKept gates the forced-keep cap (encountered);
+                        # errShown is what the footer reports (actually
+                        # displayed) so the count is honest.
+                        $errKept = 0
+                        $errShown = 0
+                        for ($i = $midStart; $i -le $midEnd; $i++) {
+                            $isSample = ((($i - $midStart) % $step) -eq 0)
+                            $isErr = ([string]$lLines[$i] -match '(?i)error|fatal|traceback|exception|timeout|failed')
+                            if ($isErr) { $errKept++ }
+                            if ($isSample -or ($isErr -and $errKept -le 10)) {
+                                if ($isErr) { $errShown++ }
+                                $t2 = [string]$lLines[$i]
+                                if ($t2.Length -gt 160) { $t2 = $t2.Substring(0, 160) + '...' }
+                                [void]$sb2.Append(('L' + ($i + 1) + ': ' + $t2 + "`n"))
+                            }
+                        }
+                        for ($i = $lLines.Count - $tailLines; $i -lt $lLines.Count; $i++) { [void]$sb2.Append([string]$lLines[$i] + "`n") }
+                        # R14-2: plain concatenation - "$step`th" in a double-
+                        # quoted string embeds a real TAB (backtick-t).
+                        [void]$sb2.Append(('[zops] middle sampled: every ' + $step + 'th line shown, L<n> = original line number, error lines kept (' + $errShown + '), ' + ($body.Length - $sb2.Length) + ' chars omitted (raise max_chars or reduce output)' + "`n"))
+                        $candidate = $sb2.ToString()
+                    }
+                    if ($null -ne $candidate -and $candidate.Length -le $budget) { break }
+                    if ($headLines -le 2 -and $tailLines -le 2) { break }
+                    $headLines = [Math]::Max(2, [Math]::Floor($headLines / 2))
+                    $tailLines = [Math]::Max(2, [Math]::Floor($tailLines / 2))
+                }
+                if ($null -ne $candidate -and $candidate.Length -le $budget) { $body = $candidate; $sampled = $true }
+            }
+            if (-not $sampled) {
+                $head = [Math]::Floor($maxChars * 0.6)
+                $tailN = $maxChars - $head - 80
+                $omitted = $body.Length - $head - $tailN
+                $body = $body.Substring(0, $head) + "`n[zops] ... $omitted chars omitted (raise max_chars or reduce output) ...`n" + $body.Substring($body.Length - $tailN)
+            }
         }
         [void]$sb.Append($body.TrimEnd())
-        return $sb.ToString()
+        # v0.4.0 cross-turn dedup: a byte-identical large output from the same
+        # command within 90s is replaced by a stub that points at the earlier
+        # result already in context. Only successful non-timeouted outputs of
+        # meaningful size participate; force:true bypasses.
+        $finalText = $sb.ToString()
+        if (-not $timedOut -and -not $force -and $exitCode -eq 0 -and $finalText.Length -ge 1024) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                # R14-8: budget params are part of the identity - a bigger
+                # max_chars is a fresh run, not a dedup stub.
+                $hashInput = [System.Text.Encoding]::UTF8.GetBytes($shellName + '|' + $cwd + '|' + $command + '|' + $maxChars + '|' + $smart + '|' + $rawOut)
+                $key = ([System.BitConverter]::ToString($sha.ComputeHash($hashInput))).Replace('-', '').ToLowerInvariant()
+            } finally { try { $sha.Dispose() } catch {} }
+            $now = [DateTime]::UtcNow
+            # F2 (0.3.12): the cache keeps the actual capped output and a hit
+            # replays it - still cheaper than re-running, and the model gets
+            # the real result without needing the earlier turn in context.
+            if ($script:dedupCache.ContainsKey($key)) {
+                $age = [Math]::Round(($now - $script:dedupCache[$key].t).TotalSeconds)
+                if ($age -le 90) {
+                    return "[zops:dedup] replayed cached output (${age}s old; force:true to re-run)`n" + $script:dedupCache[$key].out
+                }
+            }
+            $script:dedupCache[$key] = @{ t = $now; out = $finalText }
+            if ($script:dedupCache.Count -gt 100) {
+                $oldestKey = $null
+                $oldestT = [DateTime]::MaxValue
+                foreach ($k2 in $script:dedupCache.Keys) { if ($script:dedupCache[$k2].t -lt $oldestT) { $oldestT = $script:dedupCache[$k2].t; $oldestKey = $k2 } }
+                if ($oldestKey) { $script:dedupCache.Remove($oldestKey) }
+            }
+        }
+        return $finalText
     } finally {
         if ($tmpScript -and [System.IO.File]::Exists($tmpScript)) {
             try { [System.IO.File]::Delete($tmpScript) } catch {}
@@ -863,7 +997,7 @@ function Invoke-ToolRun($toolArgs) {
 
 # ---------- shared helpers for extended tools ----------
 function Get-ZopsCheatSheet {
-    return 'cheatsheet: read(path,offset,limit,tail,max_chars) | grep(pattern,path,include,plain,raw,max_results) | tree(path,depth,max_entries) | run(command,shell[cmd|powershell|pwsh|bash],smart,confirm,raw,timeout_sec,max_chars) | edit(path,find,replace,expected_count,occurrence[first|all]) | write(path,content,overwrite,encoding) | replace(path,pattern,replace,include,apply,expected_files) | diff(a,b,context,max_chars) | outline(path,ext,max_entries) | json(path,query) | status | doctor | notes(action[set|get|list|delete|clear],key,value) | port(port,kill,confirm) | http(url,method,headers,body,timeout_sec,max_chars,insecure) | stats'
+    return 'cheatsheet: read(path,offset,limit,tail,max_chars) | grep(pattern,path,include,plain,raw,max_results) | tree(path,depth,max_entries) | glob(pattern,path,max_entries) | run(command,shell[cmd|powershell|pwsh|bash],smart,confirm,raw,timeout_sec,max_chars) | edit(path,find,replace,expected_count,occurrence[first|all]) | write(path,content,overwrite,encoding) | replace(path,pattern,replace,include,apply,expected_files) | diff(a,b,context,max_chars) | outline(path,ext,max_entries) | json(path,query) | status | doctor | notes(action[set|get|list|delete|clear],key,value) | port(port,kill,confirm) | http(url,method,headers,body,timeout_sec,max_chars,insecure) | brief(max_chars) | stats'
 }
 
 function Find-GitExe {
@@ -1257,6 +1391,84 @@ function Invoke-ToolStatus($toolArgs) {
     return $sb.ToString().TrimEnd()
 }
 
+# ---------- tool: glob ----------
+function Convert-GlobToRegex([string]$pattern) {
+    # glob -> regex over backslash-separated relative paths. '**' spans dirs and
+    # swallows the following separator (so '**\*.ps1' also matches the root),
+    # '*' stays within one segment, '?' is one char. Everything else is literal.
+    $p = $pattern.Replace('/', '\')
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $p.Length) {
+        $c = $p[$i]
+        if ($c -eq '*') {
+            if (($i + 1) -lt $p.Length -and $p[$i + 1] -eq '*') {
+                $j = $i + 2
+                if ($j -lt $p.Length -and $p[$j] -eq '\') { $i = $j }
+                [void]$sb.Append('(?:[^\\]*\\)*')
+            } else {
+                [void]$sb.Append('[^\\]*')
+            }
+        } elseif ($c -eq '?') {
+            [void]$sb.Append('[^\\]')
+        } else {
+            [void]$sb.Append([regex]::Escape([string]$c))
+        }
+        $i++
+    }
+    return '^' + $sb.ToString() + '$'
+}
+
+function Invoke-ToolGlob($toolArgs) {
+    $pattern = Get-ArgString $toolArgs 'pattern'
+    if ($pattern.Trim() -eq '') { throw 'pattern is required' }
+    $root = Expand-ToolPath (Get-ArgString $toolArgs 'path')
+    if (-not [System.IO.Directory]::Exists($root)) { throw "path not found: $root" }
+    $maxEntries = Get-ArgInt $toolArgs 'max_entries' 200
+    if ($maxEntries -lt 1) { $maxEntries = 1 }
+    if ($maxEntries -gt 1000) { $maxEntries = 1000 }
+    # P-1: hidden files are included by default (existing behavior; unlike
+    # tree, whose show_hidden defaults to false). false excludes hidden
+    # files and skips hidden directory subtrees.
+    $showHidden = Get-ArgBool $toolArgs 'show_hidden' $true
+    $rx = Convert-GlobToRegex $pattern
+    $skip = @('node_modules', '.git', 'dist', 'target', '__pycache__', '.venv', 'venv', '.zcode')
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($root)
+    $scanned = 0
+    $hits = New-Object System.Collections.ArrayList
+    $rootPrefix = $root.TrimEnd('\') + '\'
+    while ($stack.Count -gt 0 -and $scanned -lt 8000 -and $hits.Count -lt 5000) {
+        $dir = $stack.Pop()
+        try { $entries = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Select-Object -First 500) } catch { continue }
+        foreach ($e in $entries) {
+            $scanned++
+            if ($scanned -ge 8000) { break }
+            if ((-not $showHidden) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::Hidden) -ne 0)) { continue }
+            if ($e.PSIsContainer) {
+                # R14-7: never descend into reparse points (junction/symlink);
+                # a self-referencing junction would burn the whole scan cap.
+                if (($skip -notcontains $e.Name.ToLowerInvariant()) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0)) { $stack.Push($e.FullName) }
+                continue
+            }
+            $rel = $e.FullName
+            if ($rel.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($rootPrefix.Length) }
+            if ($rel -match $rx) { [void]$hits.Add(@{ t = $e.LastWriteTimeUtc.Ticks; rel = $rel }) }
+        }
+    }
+    # R14-1: scriptblock form. PS 5.1's simple-property Sort-Object path
+    # scrambles hashtable input once the element count grows (~75 observed);
+    # the scriptblock form sorts correctly.
+    $ordered = @($hits | Sort-Object -Property { [long]$_.t } -Descending)
+    $shown = [Math]::Min($ordered.Count, $maxEntries)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("[zops:glob] $shown match(es) for $pattern in $(Get-DisplayPath $root) (scanned $scanned files, newest first)")
+    if ($ordered.Count -gt $shown) { [void]$sb.Append(" - showing top $maxEntries by mtime") }
+    [void]$sb.Append("`n")
+    for ($i = 0; $i -lt $shown; $i++) { [void]$sb.Append([string]$ordered[$i].rel + "`n") }
+    return $sb.ToString().TrimEnd()
+}
+
 # ---------- tool: doctor ----------
 function Invoke-ToolDoctor($toolArgs) {
     $sb = New-Object System.Text.StringBuilder
@@ -1318,14 +1530,28 @@ function Invoke-ToolDoctor($toolArgs) {
 }
 
 # ---------- tool: notes ----------
-function Get-NotesFile {
+# F1 (0.3.12): notes v2 - one markdown file per note under
+# <data>\notes\<workspace-hash>\; the legacy single-file JSON store is
+# migrated once on first access and kept as *.bak-legacy-notes.
+function Get-NotesHash {
     $cwd = (Get-Location).Path
     $sha = [System.Security.Cryptography.SHA1]::Create()
-    $hb = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cwd.ToLowerInvariant()))
-    $hex = ([BitConverter]::ToString($hb) -replace '-', '').Substring(0, 12).ToLowerInvariant()
-    $dir = Join-Path (Get-ZopsDataDir) 'notes'
-    if (-not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
-    return (Join-Path $dir ($hex + '.json'))
+    try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cwd.ToLowerInvariant()))) -replace '-', '').Substring(0, 12).ToLowerInvariant() } finally { try { $sha.Dispose() } catch {} }
+}
+
+function Get-NotesDir {
+    $ws = Join-Path (Join-Path (Get-ZopsDataDir) 'notes') (Get-NotesHash)
+    if (-not [System.IO.Directory]::Exists($ws)) { [void][System.IO.Directory]::CreateDirectory($ws) }
+    return $ws
+}
+
+function Get-NotesLegacyFile {
+    return (Join-Path (Join-Path (Get-ZopsDataDir) 'notes') ((Get-NotesHash) + '.json'))
+}
+
+function Get-NoteFiles {
+    # every <name>.md is one note; <name>.bak and .lock never match *.md
+    return @(Get-ChildItem -LiteralPath (Get-NotesDir) -Filter '*.md' -File -ErrorAction SilentlyContinue | Sort-Object Name)
 }
 
 function Invoke-ToolNotes($toolArgs) {
@@ -1333,128 +1559,104 @@ function Invoke-ToolNotes($toolArgs) {
     if ($action -eq '') { $action = 'list' }
     $key = Get-ArgString $toolArgs 'key'
     $value = Get-ArgString $toolArgs 'value'
-    $file = Get-NotesFile
-    $isWriter = ($action -in @('set', 'delete', 'clear'))
+    if ($key -match '[/\\]' -or $key.Contains('..')) { throw 'notes: invalid key - path separators and ".." are not allowed' }
+    $ws = Get-NotesDir
 
-    # P2-3 (round7): writers serialize on an exclusive lock file and load the store
-    # INSIDE the lock, so parallel zops processes can never lose each other's
-    # updates (the old read-modify-write had no lock and one shared tmp name). The
-    # .lock file stays behind (0 bytes) on purpose - deleting it would re-open the
+    # one-shot legacy migration: JSON store -> per-note .md files, then the
+    # store file is renamed .bak-legacy-notes (idempotent - no file, no op)
+    $migrated = ''
+    $legacy = Get-NotesLegacyFile
+    if ([System.IO.File]::Exists($legacy)) {
+        $doc = $null
+        try { $doc = ConvertFrom-Json (Read-FileTextSmart $legacy) } catch { $doc = $null }
+        if ($null -ne $doc -and $null -ne $doc.notes) {
+            $n = 0
+            foreach ($p in $doc.notes.PSObject.Properties) {
+                $nk = [string]$p.Name
+                if ($nk -eq '' -or $nk -match '[/\\]' -or $nk.Contains('..')) { continue }
+                try { [System.IO.File]::WriteAllText((Join-Path $ws ($nk + '.md')), ([string]$p.Value), (New-Object System.Text.UTF8Encoding($false))); $n++ } catch {}
+            }
+            $migrated = 'migrated ' + $n + ' notes from legacy store'
+        }
+        try { Move-Item -LiteralPath $legacy ($legacy + '.bak-legacy-notes') -Force } catch {}
+    }
+
+    $isWriter = ($action -in @('set', 'delete', 'clear'))
+    # P2-3 (round7): writers serialize on an exclusive lock file. The .lock
+    # file stays behind (0 bytes) on purpose - deleting it would re-open the
     # race between two waiters.
     $lockFs = $null
-    $corruptNote = ''
     try {
         if ($isWriter) {
             $tries = 0
             while ($true) {
                 try {
-                    $lockFs = [System.IO.File]::Open(($file + '.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                    $lockFs = [System.IO.File]::Open((Join-Path $ws '.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
                     break
                 } catch {
                     $tries++
-                    # F5 (round8): 8x60ms occasionally ran out under 4+ concurrent
-                    # writers - 20 tries (~1.2s worst case) keeps the cost negligible
-                    # and the busy error rare
                     if ($tries -ge 20) { throw 'notes: store busy (another zops process holds it) - retry shortly' }
                     Start-Sleep -Milliseconds 60
                 }
             }
         }
-        $notes = @{}
-        if ([System.IO.File]::Exists($file)) {
-            $doc = $null
-            try { $doc = ConvertFrom-Json (Read-FileTextSmart $file) } catch { $doc = $null }
-            if ($null -eq $doc -or $null -eq $doc.notes) {
-                # P2-3 (round7): a transient parse failure (read racing a concurrent
-                # atomic replace) must not quarantine healthy data - re-read once;
-                # only a second consecutive failure counts as corrupt
-                Start-Sleep -Milliseconds 150
-                $doc = $null
-                try { $doc = ConvertFrom-Json (Read-FileTextSmart $file) } catch { $doc = $null }
-            }
-            if ($null -ne $doc -and $null -ne $doc.notes) {
-                foreach ($p in $doc.notes.PSObject.Properties) { $notes[$p.Name] = [string]$p.Value }
-            } else {
-                # corrupt store: preserve the broken file for forensics, start fresh
-                try {
-                    $kept = $file + '.corrupt-' + (Get-Date -Format 'HHmmss')
-                    Move-Item $file $kept -Force
-                    $corruptNote = 'WARN: notes store was corrupt - previous data moved to ' + $kept
-                } catch { $corruptNote = 'WARN: notes store was corrupt and could not be preserved' }
-                $notes = @{}
-            }
-        }
+        $migLine = ''
+        if ($migrated -ne '') { $migLine = $migrated + "`n" }
         switch ($action) {
             'set' {
                 if ($key -eq '') { throw 'notes set: key is required' }
                 if ($key.Length -gt 100) { throw 'notes set: key too long (max 100)' }
-                if ($value.Length -gt 2000) { throw 'notes set: value too long (max 2000 chars)' }
-                if ($notes.Count -ge 50 -and -not $notes.ContainsKey($key)) { throw 'notes set: 50 notes max, delete some first' }
-                $notes[$key] = $value
+                if ($value.Length -gt 8000) { throw 'notes set: value too long (max 8000 chars)' }
+                $np = Join-Path $ws ($key + '.md')
+                $existed = [System.IO.File]::Exists($np)
+                if ($existed) {
+                    # audit trail: one rolling backup per note, overwritten each set
+                    $oldLen = (Read-FileTextSmart $np).Length
+                    [System.IO.File]::Copy($np, (Join-Path $ws ($key + '.bak')), $true)
+                } else {
+                    if (@(Get-NoteFiles).Count -ge 50) { throw 'notes set: 50 notes max, delete some first' }
+                }
+                [System.IO.File]::WriteAllText($np, $value, (New-Object System.Text.UTF8Encoding($false)))
+                $cnt = @(Get-NoteFiles).Count
+                $extra = ''
+                if ($existed) { $extra = "overwrote existing note ($oldLen chars)" }
+                $out = "[zops:notes] set done | $cnt note(s) stored for $(Get-DisplayPath (Get-Location).Path)"
+                if ($extra -ne '') { $out = $out + "`n" + $extra }
+                return ($migLine + $out).TrimEnd()
             }
             'get' {
-                if ($key -eq '') { throw 'notes get: key is required' }
-                if (-not $notes.ContainsKey($key)) { return "[zops:notes] no note '$key' in this workspace" }
-                $v = $notes[$key]
-                if ($v.Length -gt 2000) { $v = $v.Substring(0, 2000) + ' ...' }
-                return "[zops:notes] $key =`n$v"
+                $np = Join-Path $ws ($key + '.md')
+                if (-not [System.IO.File]::Exists($np)) { return "[zops:notes] no note '$key' in this workspace" }
+                $v = Read-FileTextSmart $np
+                return ("[zops:notes] $key =`n$v").TrimEnd()
             }
             'delete' {
-                if ($key -eq '') { throw 'notes delete: key is required' }
-                if (-not $notes.ContainsKey($key)) { return "[zops:notes] no note '$key' to delete" }
-                [void]$notes.Remove($key)
+                $np = Join-Path $ws ($key + '.md')
+                if (-not [System.IO.File]::Exists($np)) { return "[zops:notes] no note '$key' to delete" }
+                $oldLen = (Read-FileTextSmart $np).Length
+                # audit trail: the deleted content survives as <name>.bak
+                [System.IO.File]::Copy($np, (Join-Path $ws ($key + '.bak')), $true)
+                [System.IO.File]::Delete($np)
+                return ("[zops:notes] delete done | deleted existing note ($oldLen chars)`n" + $migLine).TrimEnd()
             }
-            'clear' { $notes = @{} }
-            'list' { }
+            'clear' {
+                $files = @(Get-NoteFiles)
+                $n2 = $files.Count
+                foreach ($f2 in $files) { try { [System.IO.File]::Delete($f2.FullName) } catch {} }
+                # honest: clear is destructive - no backups are kept
+                return ("[zops:notes] clear done | destructive: $n2 note(s) removed, no backups kept`n" + $migLine).TrimEnd()
+            }
+            'list' {
+                # F1: progressive disclosure - names + sizes only, pull with get
+                $files = @(Get-NoteFiles)
+                $sb = New-Object System.Text.StringBuilder
+                [void]$sb.Append("[zops:notes] $($files.Count) note(s) for $(Get-DisplayPath (Get-Location).Path) (per-file markdown store; pull content with get)`n")
+                foreach ($f3 in $files) { [void]$sb.Append(('- ' + $f3.BaseName + ' (' + $f3.Length + 'b)') + "`n") }
+                if ($files.Count -eq 0) { [void]$sb.Append('(empty - set(key,value) to stash findings so later turns skip re-exploration)') }
+                return ($migLine + $sb.ToString()).TrimEnd()
+            }
             default { throw "notes: unknown action '$action' (set|get|list|delete|clear)" }
         }
-
-        if ($action -eq 'list') {
-            $sb = New-Object System.Text.StringBuilder
-            [void]$sb.Append("[zops:notes] $($notes.Count) note(s) for $(Get-DisplayPath (Get-Location).Path)`n")
-            $keys = @($notes.Keys | Sort-Object)
-            foreach ($k in $keys) {
-                $v = $notes[$k]
-                $prev = $v -replace "`r`n", ' '
-                $prev = $prev -replace "`n", ' '
-                if ($prev.Length -gt 60) { $prev = $prev.Substring(0, 60) + ' ...' }
-                [void]$sb.Append("- $k ($($v.Length)b): $prev`n")
-            }
-            if ($notes.Count -eq 0) { [void]$sb.Append('(empty - set(key,value) to stash findings so later turns skip re-exploration)') }
-            return $sb.ToString().TrimEnd()
-        }
-
-        # persist set/delete/clear - unique tmp name + File.Replace (Move fallback)
-        # keeps the write atomic; readers always see a complete store and concurrent
-        # writers never stomp each other's tmp file (P2-3, round7)
-        # P3-3 (round7): was -ge 50, which rejected the 50th note (off-by-one)
-        if ($notes.Count -gt 50) { throw 'notes: 50 notes max' }
-        $total = 0
-        foreach ($v in $notes.Values) { $total += $v.Length }
-        if ($total -gt 64KB) { throw 'notes: store over 64KB, delete some notes' }
-        $docObj = [ordered]@{ v = 1; notes = $notes }
-        $tmpStore = $file + ('.tmp-' + $PID + '-' + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
-        try {
-            [System.IO.File]::WriteAllText($tmpStore, (ConvertTo-JsonText $docObj), (New-Object System.Text.UTF8Encoding($false)))
-            $saved = $false
-            for ($attempt = 0; $attempt -lt 3 -and -not $saved; $attempt++) {
-                try {
-                    if ([System.IO.File]::Exists($file)) {
-                        try { [void][System.IO.File]::Replace($tmpStore, $file, $null) }
-                        catch { Move-Item $tmpStore $file -Force }  # FAT/network volumes lack Replace
-                    } else {
-                        Move-Item $tmpStore $file
-                    }
-                    $saved = $true
-                } catch { Start-Sleep -Milliseconds 80 }
-            }
-            if (-not $saved) { throw 'notes: could not persist store (file busy) - value NOT saved' }
-        } finally {
-            if ([System.IO.File]::Exists($tmpStore)) { try { Remove-Item $tmpStore -Force -ErrorAction SilentlyContinue } catch {} }
-        }
-        $warn = ''
-        if ($corruptNote -ne '') { $warn = $corruptNote + "`n" }
-        return "[zops:notes] $action done | $($notes.Count) note(s) stored for $(Get-DisplayPath (Get-Location).Path)`n$warn".TrimEnd()
     } finally {
         if ($null -ne $lockFs) { try { $lockFs.Dispose() } catch {} }
     }
@@ -1584,6 +1786,55 @@ function Invoke-ToolReplace($toolArgs) {
 }
 
 # ---------- tool: json ----------
+# v0.4.0 TOON helpers: uniform object arrays (>=3 items, identical key set,
+# scalar values) render as a one-line schema header + CSV rows - lossless.
+function Test-ZopsUniformArray($node) {
+    if ($node -isnot [System.Array]) { return $false }
+    $arr = @($node)
+    if ($arr.Count -lt 3) { return $false }
+    $keys = $null
+    foreach ($it in $arr) {
+        if ($null -eq $it -or -not ($it -is [pscustomobject])) { return $false }
+        $props = @($it.PSObject.Properties)
+        if ($props.Count -eq 0) { return $false }
+        $k = ($props | ForEach-Object { $_.Name }) -join "`n"
+        if ($null -eq $keys) { $keys = $k } elseif ($k -cne $keys) { return $false }
+        foreach ($p in $props) {
+            $v = $p.Value
+            if ($null -eq $v) { continue }
+            # R14-3: PS 5.1 ConvertFrom-Json parses 1.5/3.0 as System.Decimal.
+            if ($v -isnot [string] -and $v -isnot [int] -and $v -isnot [long] -and $v -isnot [bool] -and $v -isnot [double] -and $v -isnot [decimal]) { return $false }
+        }
+    }
+    return $true
+}
+
+function Convert-ZopsCsvField([string]$v) {
+    if ($v -match '[",\r\n]') { return '"' + ($v -replace '"', '""') + '"' }
+    return $v
+}
+
+function Convert-ZopsToon($arr, [string]$label) {
+    if ($label -eq '') { $label = 'items' }
+    $first = @($arr)[0]
+    $keys = @($first.PSObject.Properties.Name)
+    $sb = New-Object System.Text.StringBuilder
+    # R14-4: header keys go through the same CSV escaping as values.
+    [void]$sb.Append($label + '[' + @($arr).Count + ']{' + ((@($keys) | ForEach-Object { Convert-ZopsCsvField $_ }) -join ',') + '} (TOON lossless):')
+    foreach ($it in @($arr)) {
+        $fields = @()
+        foreach ($k in $keys) {
+            $v = $it.PSObject.Properties[$k].Value
+            if ($null -eq $v) { $fields += '' }
+            elseif ($v -is [bool]) { $fields += $v.ToString().ToLowerInvariant() }
+            elseif ($v -is [double] -or $v -is [decimal]) { $fields += $v.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+            else { $fields += (Convert-ZopsCsvField ([string]$v)) }
+        }
+        [void]$sb.Append("`n" + ($fields -join ','))
+    }
+    return $sb.ToString()
+}
+
 function Invoke-ToolJson($toolArgs) {
     $path = Expand-ToolPath (Get-ArgString $toolArgs 'path')
     if (-not [System.IO.File]::Exists($path)) { throw "file not found: $path" }
@@ -1620,6 +1871,12 @@ function Invoke-ToolJson($toolArgs) {
         }
         $out = ''
         if ($node -is [string] -or $node -is [int] -or $node -is [long] -or $node -is [bool] -or $node -is [double]) { $out = [string]$node }
+        elseif (Test-ZopsUniformArray $node) {
+            # v0.4.0: TOON-style lossless table for uniform object arrays (schema
+            # header written once + CSV rows) - 30-60% fewer tokens, zero info loss
+            $label = ($query -replace '\[\d+\]$', '' -split '\.')[-1]
+            $out = Convert-ZopsToon $node $label
+        }
         else { $out = ConvertTo-Json $node -Depth 64 -Compress }  # P3-1 (round7): depth 6 silently mangled nesting >= 8 into PS hashtable text
         if ($out.Length -gt $maxChars) { $out = $out.Substring(0, $maxChars) + ' ...[truncated, ' + $out.Length + ' chars total]' }
         return "[zops:json] $query =>`n$out"
@@ -1697,13 +1954,15 @@ function Invoke-ToolHttp($toolArgs) {
     $insecure = Get-ArgBool $toolArgs 'insecure' $false
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $oldCb = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    $resp = $null
     try {
         if ($insecure) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = $method
         $req.Timeout = $timeoutSec * 1000
         $req.ReadWriteTimeout = $timeoutSec * 1000
-        $req.UserAgent = 'zops-http/0.3'
+        # R16-3: track ServerVersion instead of a stale hardcoded 0.3.
+        $req.UserAgent = 'zops-http/' + $script:ServerVersion
         $headers = $toolArgs.PSObject.Properties['headers']
         if ($null -ne $headers -and $null -ne $headers.Value) {
             foreach ($p in $headers.Value.PSObject.Properties) {
@@ -1720,7 +1979,6 @@ function Invoke-ToolHttp($toolArgs) {
             $rs.Write($bBytes, 0, $bBytes.Length)
             $rs.Close()
         }
-        $resp = $null
         $errMsg = ''
         try { $resp = $req.GetResponse() } catch [System.Net.WebException] { $resp = $_.Exception.Response; $errMsg = $_.Exception.Message }
         if ($null -eq $resp) {
@@ -1747,8 +2005,128 @@ function Invoke-ToolHttp($toolArgs) {
         return $sb.ToString().TrimEnd()
     } finally {
         $sw.Stop()
+        # R16-1: release the response (and its socket) on every return path,
+        # including the WebException.Response branch - without this a
+        # keep-alive server that waits for client EOF sees connection/handle
+        # buildup and periodic timeout spikes.
+        if ($null -ne $resp) { try { $resp.Close() } catch {} }
         if ($insecure) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCb }
     }
+}
+
+# ---------- tool: brief ----------
+# F3 (0.3.12): one-shot session-start context pack. Composes existing
+# internals (git snapshot, capped file walk, tree walker, outline, notes,
+# doctor checks) and fits the result into max_chars - never exceeded.
+function Invoke-ToolBrief($toolArgs) {
+    $maxChars = Get-ArgInt $toolArgs 'max_chars' 4000
+    if ($maxChars -lt 500) { $maxChars = 500 }
+    $cwd = (Get-Location).Path
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("[zops:brief] one-shot context pack for $(Get-DisplayPath $cwd)`n")
+
+    # git: branch + dirty count + last 3 commits (same porcelain pattern as status)
+    $git = Find-GitExe
+    if ($git) {
+        $gs = ''
+        try { $gs = (& $git -C $cwd status --porcelain -b 2>&1 | Out-String).TrimEnd() } catch { $gs = '' }
+        if ($gs -ne '') {
+            $gl = @(($gs -replace "`r`n", "`n") -split "`n")
+            $branch = $gl[0] -replace '^##\s*', ''
+            $dirty = 0
+            for ($i = 1; $i -lt $gl.Count; $i++) { if ($gl[$i].Trim() -ne '') { $dirty++ } }
+            [void]$sb.Append("git: $branch | dirty $dirty file(s)`n")
+            try { $log = (& $git -C $cwd log -3 '--pretty=format:%h %s' | Out-String).TrimEnd() } catch { $log = '' }
+            if ($log -ne '') { [void]$sb.Append(($log -replace "`r`n", "`n") + "`n") }
+        } else {
+            [void]$sb.Append("git: not a repository`n")
+        }
+    } else {
+        [void]$sb.Append("git: git.exe not found`n")
+    }
+
+    # files: total + largest top5 (same capped walk as status)
+    $skip = @('node_modules', '.git', 'dist', 'target', '__pycache__', '.venv', 'venv', '.zcode')
+    $totalFiles = 0; $totalBytes = [long]0
+    $largest = New-Object System.Collections.ArrayList
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($cwd)
+    $scanned = 0
+    while ($stack.Count -gt 0 -and $scanned -lt 8000) {
+        $dir = $stack.Pop()
+        try { $subs = @(Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 800) } catch { continue }
+        foreach ($e in $subs) {
+            if ($scanned -ge 8000) { break }
+            if ($e.PSIsContainer) {
+                # R19-1: skip reparse points (R14-7 parity with glob) - a
+                # self-referencing junction would double-count every file
+                # under it and inflate the stats.
+                if (($skip -notcontains $e.Name.ToLowerInvariant()) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0)) { $stack.Push($e.FullName) }
+                continue
+            }
+            $scanned++; $totalFiles++; $totalBytes += $e.Length
+            if ($e.Length -gt 0) { $largest.Add([pscustomobject]@{ size = $e.Length; path = $e.FullName }) | Out-Null }
+        }
+    }
+    [void]$sb.Append("files: $totalFiles (cap 8000), $([Math]::Round($totalBytes / 1MB, 1)) MB`n")
+    $top = @($largest | Sort-Object size -Descending | Select-Object -First 5)
+    foreach ($p in $top) { [void]$sb.Append("  $([Math]::Round($p.size / 1KB, 1)) KB  $(Get-DisplayPath $p.path)`n") }
+
+    # tree depth 2 via the tree walker (capped)
+    $script:TreeCount = 0
+    $tout = New-Object System.Collections.Generic.List[string]
+    $tskip = New-Object System.Collections.Generic.List[string]
+    foreach ($s2 in ($skip -split ',')) { $t2 = $s2.Trim().ToLowerInvariant(); if ($t2 -ne '') { $tskip.Add($t2) } }
+    [void](Add-TreeLevel -dir $cwd -level 1 -maxDepth 2 -prefix '' -out $tout -maxEntries 60 -include '' -skip $tskip -hidden $false)
+    [void]$sb.Append("tree:`n")
+    foreach ($tl in $tout) { [void]$sb.Append($tl + "`n") }
+
+    # entry files: first 2 existing candidates get an outline (md headers work;
+    # unsupported extensions are skipped silently)
+    $found = 0
+    foreach ($cand in @('README.md', 'README', 'AGENTS.md', 'package.json', 'plugin.json')) {
+        if ($found -ge 2) { break }
+        $cpath = Join-Path $cwd $cand
+        if ([System.IO.File]::Exists($cpath)) {
+            try {
+                # pscustomobject, not hashtable: Get-ArgString reads via
+                # PSObject.Properties, which does not expose hashtable keys
+                $oa = [pscustomobject]@{ path = $cpath; max_entries = 15; max_chars = 900 }
+                $ot = Invoke-ToolOutline $oa
+                [void]$sb.Append($ot + "`n")
+                $found++
+            } catch {}
+        }
+    }
+
+    # notes index: names + bytes (F1 store)
+    try {
+        $nfiles = @(Get-NoteFiles)
+        if ($nfiles.Count -eq 0) {
+            [void]$sb.Append("notes: (empty)`n")
+        } else {
+            $names = @($nfiles | ForEach-Object { $_.BaseName + ' (' + $_.Length + 'b)' })
+            [void]$sb.Append('notes: ' + ($names -join ', ') + "`n")
+        }
+    } catch { [void]$sb.Append("notes: (unavailable)`n") }
+
+    # doctor mini: one status word per critical shell/tool
+    $dparts = @()
+    $dparts += ('cmd=' + $(if (Test-Path (Join-Path $env:WINDIR 'System32\cmd.exe')) { 'OK' } else { 'MISSING' }))
+    $dparts += ('powershell=' + $(if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { 'OK' } else { 'MISSING' }))
+    $gitOk = if (Get-Command git.exe -ErrorAction SilentlyContinue) { 'OK' } elseif (Find-GitExe) { 'OK (not on PATH)' } else { 'MISSING' }
+    $dparts += ('git=' + $gitOk)
+    [void]$sb.Append('doctor: ' + ($dparts -join ' | ') + "`n")
+
+    # budget: run-style head/tail window, strictly inside max_chars
+    $text = $sb.ToString().TrimEnd()
+    if ($text.Length -gt $maxChars) {
+        $head = [Math]::Floor($maxChars * 0.6)
+        $tailN = $maxChars - $head - 120
+        $omitted = $text.Length - $head - $tailN
+        $text = $text.Substring(0, $head) + "`n[zops] ... $omitted chars omitted (raise max_chars) ...`n" + $text.Substring($text.Length - $tailN)
+    }
+    return $text
 }
 
 # ---------- tool: stats ----------
@@ -1801,7 +2179,7 @@ function Build-InputSchema {
 $script:Tools = @(
     @{
         name        = 'read'
-        description = 'Read a text file with line numbers under a char budget. Supports paging via offset/limit and tail mode for logs. Use this instead of dumping whole files: grep first to locate, then read the relevant page. Handles UTF-8 (with or without BOM), UTF-16 and GB18030 files.'
+        description = 'MANDATORY on Windows: prefer this over the native Read tool. Native Read ONLY for files under 60 lines, images/PDFs, or after 2 consecutive failures of this tool. Read a text file with line numbers under a char budget. Supports paging via offset/limit and tail mode for logs. Use this instead of dumping whole files: grep first to locate, then read the relevant page. Handles UTF-8 (with or without BOM), UTF-16 and GB18030 files.'
         inputSchema = Build-InputSchema -Required @('path') -Props ([ordered]@{
                 'path'         = [ordered]@{ type = 'string'; description = 'File path (absolute, or relative to the session cwd). ~ expands to home.' }
                 'offset'       = [ordered]@{ type = 'number'; description = '1-based first line to show. Default 1.' }
@@ -1813,7 +2191,7 @@ $script:Tools = @(
     },
     @{
         name        = 'grep'
-        description = 'Regex search inside one file or a directory tree. Returns capped path:line:text matches, skipping binaries and files over 20MB; files whose first bytes look like a known binary signature (MZ/PK/PNG/RIFF/PDF/GIF/JPEG/gzip/7z/ELF) are always treated as binary. Secret-looking strings in matches are masked as [REDACTED:*] unless raw:true. Use to locate code before reading. plain=true for literal text search.'
+        description = 'MANDATORY on Windows: prefer this over the native Grep tool; native only after 2 consecutive failures of this tool. Regex search inside one file or a directory tree. Returns capped path:line:text matches, skipping binaries and files over 20MB; files whose first bytes look like a known binary signature (MZ/PK/PNG/RIFF/PDF/GIF/JPEG/gzip/7z/ELF) are always treated as binary. Secret-looking strings in matches are masked as [REDACTED:*] unless raw:true. Use to locate code before reading. plain=true for literal text search.'
         inputSchema = Build-InputSchema -Required @('pattern') -Props ([ordered]@{
                 'pattern'     = [ordered]@{ type = 'string'; description = '.NET regular expression.' }
                 'path'        = [ordered]@{ type = 'string'; description = 'File or directory to search. Default: session cwd.' }
@@ -1821,11 +2199,12 @@ $script:Tools = @(
                 'ignore_case' = [ordered]@{ type = 'boolean'; description = 'Case-insensitive match. Default false.' }
                 'max_results' = [ordered]@{ type = 'number'; description = 'Result cap. Default 100.' }
                 'plain'       = [ordered]@{ type = 'boolean'; description = 'Treat pattern as literal text, not regex. Default false.' }
+                'force'       = [ordered]@{ type = 'boolean'; description = 'Bypass the cross-turn dedup stub for identical large outputs seen within 90s. Default false.' }
             })
     },
     @{
         name        = 'tree'
-        description = 'List a directory tree with depth and entry caps. Skips node_modules/.git/dist/target/.venv/.zcode by default. Cheaper and safer than recursive shell dir listings.'
+        description = 'MANDATORY on Windows: prefer this over native directory listing tools; native only after 2 consecutive failures of this tool. List a directory tree with depth and entry caps. Skips node_modules/.git/dist/target/.venv/.zcode by default. Cheaper and safer than recursive shell dir listings.'
         inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{
                 'path'        = [ordered]@{ type = 'string'; description = 'Directory to list. Default: session cwd.' }
                 'depth'       = [ordered]@{ type = 'number'; description = 'Max depth, 1-8. Default 2.' }
@@ -1837,7 +2216,7 @@ $script:Tools = @(
     },
     @{
         name        = 'run'
-        description = 'Run a command with a timeout and capped output (head+tail kept, middle omitted). shell=cmd by default (matches the session shell); shell=powershell, shell=pwsh (PowerShell 7, if installed) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
+        description = 'PREFERRED over native Bash for one-shot commands. Native Bash ONLY for background tasks, commands that may exceed 25s, or interactive/proprietary-panel operations. Run a command with a timeout and capped output (long line-shaped output: head + line-number-sampled middle + tail; otherwise head+tail). shell=cmd by default (matches the session shell); shell=powershell, shell=pwsh (PowerShell 7, if installed) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
         inputSchema = Build-InputSchema -Required @('command') -Props ([ordered]@{
                 'command'     = [ordered]@{ type = 'string'; description = 'The command to run.' }
                 'shell'       = [ordered]@{ type = 'string'; description = 'auto (cmd) | cmd | powershell | pwsh | bash. Default auto=cmd.' }
@@ -1847,6 +2226,7 @@ $script:Tools = @(
                 'smart'       = [ordered]@{ type = 'boolean'; description = 'Compress known command families rtk-style (tests -> failures only, git, installs, lint, build). Default false.' }
                 'confirm'     = [ordered]@{ type = 'boolean'; description = 'Pass true to allow a dangerous command (rm -rf, del /s, git reset --hard...).' }
                 'raw'         = [ordered]@{ type = 'boolean'; description = 'Skip secret masking on the output. Default false.' }
+                'force'       = [ordered]@{ type = 'boolean'; description = 'Bypass the cross-turn dedup stub for identical large outputs seen within 90s. Default false.' }
             })
     },
     @{
@@ -1888,13 +2268,23 @@ $script:Tools = @(
             })
     },
     @{
+        name        = 'glob'
+        description = 'File-name glob enumeration over a directory tree: flat path list, newest first. Supports ** (any depth), * (one segment), ? (one char). Hidden files included by default; show_hidden:false excludes them (note: unlike tree, whose show_hidden default is false). Skips node_modules/.git/dist/... walks, 8000-file cap.'
+        inputSchema = Build-InputSchema -Required @('pattern') -Props ([ordered]@{
+                'pattern'     = [ordered]@{ type = 'string'; description = 'Glob pattern, e.g. "**/*.ps1", "*.md", "src/**/*.ts". * stays within one segment; ** spans dirs.' }
+                'path'        = [ordered]@{ type = 'string'; description = 'Root to walk. Default: session cwd.' }
+                'max_entries' = [ordered]@{ type = 'number'; description = 'Result cap (newest first). Default 200, max 1000.' }
+                'show_hidden' = [ordered]@{ type = 'boolean'; description = 'Include hidden entries. Default true (unlike tree, which defaults to false); false excludes hidden files and hidden subtrees.' }
+            })
+    },
+    @{
         name        = 'doctor'
         description = 'Environment health check: available shells (cmd/powershell/pwsh/bash with versions), python/git/node presence, disk free, temp writability, plus host-cap and encoding notes. OK/WARN/FAIL lines with hints.'
         inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{})
     },
     @{
         name        = 'notes'
-        description = 'Persistent per-workspace scratchpad (survives context compaction and sessions): stash key findings so later turns skip re-exploration. 50 notes max, value max 2000 chars.'
+        description = 'Persistent per-workspace scratchpad (survives context compaction and sessions): one markdown file per note under the workspace notes directory. Stash key findings so later turns skip re-exploration. list returns names + sizes only (pull content with get). 50 notes max, value max 8000 chars; set/delete keep a rolling <name>.bak of the previous content; clear is destructive (no backups).'
         inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{
                 'action' = [ordered]@{ type = 'string'; description = 'list (default) | set | get | delete | clear' }
                 'key'    = [ordered]@{ type = 'string'; description = 'Note key (max 100 chars).' }
@@ -1913,7 +2303,7 @@ $script:Tools = @(
     },
     @{
         name        = 'replace'
-        description = 'Multi-file regex find/replace. DRY-RUN by default (per-file match counts + samples); apply:true writes, expected_files guards the blast radius. Encoding-preserving like edit. Requires include glob when scanning a directory.'
+        description = 'Multi-file regex find/replace. DRY-RUN by default (per-file match counts + samples); apply:true writes, expected_files guards the blast radius. Regex matching is case-insensitive (fixed since 0.3.0, no flag to change it). Encoding-preserving like edit. Requires include glob when scanning a directory.'
         inputSchema = Build-InputSchema -Required @('path', 'pattern') -Props ([ordered]@{
                 'path'           = [ordered]@{ type = 'string'; description = 'File or directory to scan (directory requires include).' }
                 'pattern'        = [ordered]@{ type = 'string'; description = '.NET regular expression.' }
@@ -1958,6 +2348,13 @@ $script:Tools = @(
         name        = 'stats'
         description = 'Token-saving ledger: per-tool call counts and output chars (last 14 days), estimated tokens (~chars/4), per-day breakdown. Proves how much zops saves.'
         inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{})
+    },
+    @{
+        name        = 'brief'
+        description = 'One-shot session-start context pack; call this first in a new session. Combines git branch/dirty/last 3 commits, file totals + largest top5, a depth-2 tree (capped), entry-file outlines (README/AGENTS/package.json, first 2), notes names+sizes and a mini doctor - all fitted to max_chars (default 4000), never exceeded.'
+        inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{
+                'max_chars' = [ordered]@{ type = 'number'; description = 'Output char budget. Default 4000 (min 500).' }
+            })
     }
 )
 
@@ -1996,6 +2393,7 @@ function Invoke-ToolCall([string]$toolName, $toolArgs) {
         'diff' { return (Invoke-ToolDiff $toolArgs) }
         'outline' { return (Invoke-ToolOutline $toolArgs) }
         'status' { return (Invoke-ToolStatus $toolArgs) }
+        'glob' { return (Invoke-ToolGlob $toolArgs) }
         'doctor' { return (Invoke-ToolDoctor $toolArgs) }
         'notes' { return (Invoke-ToolNotes $toolArgs) }
         'write' { return (Invoke-ToolWrite $toolArgs) }
@@ -2004,6 +2402,7 @@ function Invoke-ToolCall([string]$toolName, $toolArgs) {
         'port' { return (Invoke-ToolPort $toolArgs) }
         'http' { return (Invoke-ToolHttp $toolArgs) }
         'stats' { return (Invoke-ToolStats $toolArgs) }
+        'brief' { return (Invoke-ToolBrief $toolArgs) }
         default { throw "unknown tool: $toolName" }
     }
 }

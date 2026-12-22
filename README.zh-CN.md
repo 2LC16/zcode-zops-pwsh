@@ -1,6 +1,6 @@
 # zops — 给 ZCode 的 Windows 省 token 工具集（中文说明）
 
-单文件 PowerShell MCP 插件，给 ZCode agent **16 个省 token 工具**：封顶读文件、代码搜索、原子编辑、按命令类型压缩输出、密钥遮蔽等。所有输出有预算，所有失败都诚实。
+单文件 PowerShell MCP 插件，给 ZCode agent **17 个省 token 工具**：封顶读文件、代码搜索、原子编辑、按命令类型压缩输出、密钥遮蔽等。所有输出有预算，所有失败都诚实。
 
 > agent 的 token 大头不是任务本身，而是原始命令输出和整文件倾倒。zops 把这些全部封顶、清洗、结构化。
 
@@ -43,13 +43,12 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `glob` | 文件名 glob 枚举（`**/*.ps1`、`src/**/*.ts`）：平铺路径列表，按修改时间倒序 |
 | `run` | Shell 执行（cmd/PowerShell/pwsh/bash）：输出封顶（长输出中段带行号采样）、超时杀进程树、可选 rtk 式 `smart` 压缩、危险命令门禁、密钥遮蔽、90 秒跨轮判重（`force` 绕过） |
 | `edit` | 原子查找替换，`expected_count` 防呆——0 命中或次数不符直接报错不落盘 |
-| `write` | 新建文件，显式编码（补 `edit` 只能改已有文件的空缺） |
+| `write` | 新建文件，显式编码（补 `edit` 只能改已有文件的空缺）；`.ps1`/`.psm1` 默认 utf8-bom，PS 5.1 才能正确解析非 ASCII 脚本 |
 | `diff` | 双文件对比，git 优先，无 git 走粗粒度回退，输出封顶 |
 | `outline` | 代码骨架：def/class/fn/interface 按语言识别，单文件或目录 |
 | `status` | 一次拿全：git 状态、文件总量、最大文件、大日志、磁盘 |
 | `doctor` | 环境体检：shell/python/git/node、磁盘、temp、编码提示 |
 | `notes` | 按工作区持久化便签——一条笔记一个 markdown 文件，list 只回名字（内容用 `get` 拉取）；上限 50 条、单条 8000 字符，set/delete 留 `.bak` 回滚 |
-| `brief` | 会话起步一键上下文包：git 快照、文件总量+最大 top5、迷你树、入口文件骨架、notes 索引、迷你体检——新会话开场先调它 |
 | `replace` | 跨文件批量替换：默认 dry-run，`apply` + `expected_files` 才写；正则匹配不区分大小写 |
 | `json` | JSON 校验/速览/点路径取值；均匀数组输出 TOON 式无损表格 |
 | `port` | 端口 → PID → 进程名；可 kill（需 confirm） |
@@ -88,10 +87,11 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 ## 测试
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
 ```
 
-110 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返），文件重定向驱动真实 server 进程，确定性、无交互管道。
+143 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返），文件重定向驱动真实 server 进程，确定性、无交互管道。`test_ps51.ps1` 是 PS 5.1 守门：真 5.1 解析器校验、PS7 专属语法黑名单扫描、以及用真 5.1 引擎跑全量套件（子 powershell 路径可用 `ZOPS_TEST_PSEXE` 覆盖）。
 
 ## 致谢
 
@@ -101,4 +101,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+MIT 非商业（MIT-NC），见 [LICENSE](LICENSE)。

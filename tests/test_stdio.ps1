@@ -7,6 +7,10 @@
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 $ErrorActionPreference = 'Stop'
 $server = if ($env:ZOPS_TEST_SERVER) { $env:ZOPS_TEST_SERVER } else { Join-Path $PSScriptRoot '..\mcp\server.ps1' }
+# PS 5.1 hardening: child powershell used for stub / server / sleeper launches.
+# Default 'powershell'; override with ZOPS_TEST_PSEXE (the 5.1 gate sets it to
+# the real 5.1 exe, since PATH 'powershell' may be a policy-restricted pwsh7).
+$psExe = if ($env:ZOPS_TEST_PSEXE) { $env:ZOPS_TEST_PSEXE } else { 'powershell' }
 $pass = 0; $fail = 0
 
 function JsonU([string]$s) {
@@ -43,12 +47,6 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('zops-test-' + [Guid]::NewGu
 # F1 (round-19): isolate the notes data dir from the real per-user store so
 # the legacy-migration fixture below is deterministic
 $env:ZOPS_DATA_DIR = Join-Path $tmp 'data'
-# R19-1 (round-19): the server cwd becomes $tmp (Set-Location below) so brief
-# walks a controlled tree; the self-junction here must not inflate its count
-$r19j = Join-Path $tmp 'r19j'
-[void][System.IO.Directory]::CreateDirectory($r19j)
-for ($kj = 1; $kj -le 5; $kj++) { [System.IO.File]::WriteAllText((Join-Path $r19j ('jf' + $kj + '.txt')), 'x', (New-Object System.Text.UTF8Encoding($false))) }
-$null = & cmd /c ('mklink /J "' + (Join-Path $r19j 'self') + '" "' + (Join-Path $r19j 'self') + '"')
 $inFile = Join-Path $tmp 'in.jsonl'
 $outFile = Join-Path $tmp 'out.jsonl'
 $errFile = Join-Path $tmp 'err.txt'
@@ -179,7 +177,7 @@ $reqs += (Req 75 'run' @{ command = 'erase /s /q zzz-r7-gone.tmp'; shell = 'cmd'
 # P2-5: timeout must kill the whole tree (cmd -> powershell sleeper)
 $sleeperFile = Join-Path $tmp 'r7sleeper.ps1'
 [System.IO.File]::WriteAllText($sleeperFile, 'Start-Sleep -Seconds 6', (New-Object System.Text.UTF8Encoding($false)))
-$reqs += (Req 76 'run' @{ command = ('cmd /c powershell -NoProfile -File "' + $sleeperFile + '"'); shell = 'cmd'; timeout_sec = 2; cwd = $tmp })
+$reqs += (Req 76 'run' @{ command = ('cmd /c ' + $psExe + ' -NoProfile -File "' + $sleeperFile + '"'); shell = 'cmd'; timeout_sec = 2; cwd = $tmp })
 # P3-1/P3-2: deep nesting renders fully; out-of-range index errors
 $deepFile = Join-Path $tmp 'deep.json'
 $deepJson = ''
@@ -370,7 +368,7 @@ while ($served -lt 2 -and [DateTime]::UtcNow -lt $deadline) {
 [System.IO.File]::WriteAllText($stubFile, $stubBody, (New-Object System.Text.UTF8Encoding($false)))
 for ($pp = 47900; $pp -lt 47940 -and $r16port -eq 0; $pp++) {
     $stubOut = Join-Path $tmp ('stub-http-out-' + $pp + '.txt')
-    $stubProc = Start-Process powershell -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $stubFile + '" -Port ' + $pp + ' -OutFile "' + $stubOut + '"') -PassThru -WindowStyle Hidden
+    $stubProc = Start-Process -FilePath $psExe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $stubFile + '" -Port ' + $pp + ' -OutFile "' + $stubOut + '"') -PassThru -WindowStyle Hidden
     $listening = $false
     for ($w = 0; $w -lt 24; $w++) {
         if ([System.IO.File]::Exists($stubOut)) { $listening = ([System.IO.File]::ReadAllText($stubOut) -eq 'listening'); break }
@@ -412,14 +410,16 @@ $reqs += (Req 123 'notes' @{ action = 'set'; key = 'alpha'; value = 'SECOND-ALPH
 $reqs += (Req 124 'notes' @{ action = 'set'; key = 'a/b'; value = 'x' })
 $reqs += (Req 125 'notes' @{ action = 'set'; key = 'big'; value = $r19big })
 $reqs += (Req 126 'notes' @{ action = 'delete'; key = 'alpha' })
-# F3: brief fits the default 4000 budget and a deliberately small one
+# --- 0.3.13 regressions (round-21: drop brief -> 17 tools + PS5.1 hardening) ---
+# brief is gone: calling it must be an honest unknown-tool error
 $reqs += (Req 127 'brief' @{})
-$reqs += (Req 128 'brief' @{ max_chars = 700 })
-# R19-1: brief walks the (controlled) server cwd - the r19j self-junction
-# must not inflate its file count
-$reqs += (Req 129 'brief' @{})
-# server cwd = $tmp from here on: notes hash and the brief walk are all
-# relative to the controlled fixture tree
+# write: .ps1 with non-ASCII content defaults to utf8-bom (PS 5.1-safe)
+$r21ps = Join-Path $tmp 'r21bom.ps1'
+$r21cn = [string][char]0x4E2D + [string][char]0x6587
+$reqs += (Req 128 'write' @{ path = $r21ps; content = ('# ' + $r21cn + ' Write-Output ok') })
+# status in a non-git dir must stay clean (PS51-F1: no fatal-as-branch leak)
+$reqs += (Req 129 'status' @{ path = $tmp })
+# server cwd = $tmp from here on: notes hash is relative to the fixture tree
 Set-Location $tmp
 # F1 migration fixture: a v1 legacy JSON store with two notes, at the exact
 # path Get-NotesLegacyFile computes for the server cwd (= $tmp)
@@ -429,10 +429,37 @@ $r19notes = Join-Path (Join-Path $env:ZOPS_DATA_DIR 'notes') $r19hex
 [void][System.IO.Directory]::CreateDirectory($r19notes)
 [System.IO.File]::WriteAllText((Join-Path (Join-Path $env:ZOPS_DATA_DIR 'notes') ($r19hex + '.json')), '{"v":1,"notes":{"alpha":"AAA","beta":"BETA-CONTENT-XYZ"}}', (New-Object System.Text.UTF8Encoding($false)))
 $r19big = 'x' * 8000
+# R22-1 fixture: a real git repo with one staged add ('A ') and one worktree-
+# only modification (' M'); staged count must be 1, dirty 2
+$gitExe = $null
+$gcmd = Get-Command git.exe -ErrorAction SilentlyContinue
+if ($gcmd) { $gitExe = $gcmd.Source }
+if (-not $gitExe) {
+    foreach ($gcand in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'), 'C:\Program Files\Git\cmd\git.exe', 'C:\Program Files (x86)\Git\cmd\git.exe', 'D:\PortableGit\cmd\git.exe')) {
+        if ([System.IO.File]::Exists($gcand)) { $gitExe = $gcand; break }
+    }
+}
+$r22ok = $false
+$r22repo = Join-Path $tmp 'r22repo'
+if ($gitExe) {
+    try {
+        [void][System.IO.Directory]::CreateDirectory($r22repo)
+        $r22u8 = New-Object System.Text.UTF8Encoding($false)
+        $null = & $gitExe -C $r22repo -c core.autocrlf=false init -q
+        [System.IO.File]::WriteAllText((Join-Path $r22repo 'base.txt'), ('base' + [char]10), $r22u8)
+        $null = & $gitExe -C $r22repo -c core.autocrlf=false add base.txt
+        $null = & $gitExe -C $r22repo -c user.name=r22 -c user.email=r22@example.invalid -c commit.gpgsign=false -c core.autocrlf=false commit -q -m init
+        [System.IO.File]::WriteAllText((Join-Path $r22repo 'base.txt'), ('base changed' + [char]10), $r22u8)
+        [System.IO.File]::WriteAllText((Join-Path $r22repo 'staged.txt'), ('staged' + [char]10), $r22u8)
+        $null = & $gitExe -C $r22repo -c core.autocrlf=false add staged.txt
+        $r22ok = $true
+        $reqs += (Req 130 'status' @{ path = $r22repo })
+    } catch { $r22ok = $false }
+}
 [System.IO.File]::WriteAllLines($inFile, $reqs, (New-Object System.Text.UTF8Encoding($false)))
 
 # --- run the server (stdin/stdout/stderr via file redirect; deterministic) ---
-$cmdLine = '/c chcp 65001 >nul & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $inFile + '" > "' + $outFile + '" 2> "' + $errFile + '"'
+$cmdLine = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $inFile + '" > "' + $outFile + '" 2> "' + $errFile + '"'
 $proc = Start-Process cmd -ArgumentList $cmdLine -PassThru -WindowStyle Hidden
 if (-not $proc.WaitForExit(180000)) {
     try { $proc.Kill() } catch {}
@@ -480,10 +507,10 @@ function Assert([string]$name, [bool]$cond, [string]$detail) {
 }
 
 # --- assertions ---
- Assert 'initialize version 0.3.12' ($resp[1].result.serverInfo.version -eq '0.3.12') ([string]$resp[1].result.serverInfo.version)
+ Assert 'initialize version 0.3.13' ($resp[1].result.serverInfo.version -eq '0.3.13') ([string]$resp[1].result.serverInfo.version)
 $names = @($resp[2].result.tools | ForEach-Object { $_.name })
-    Assert 'tools/list has 18 tools' ($names.Count -eq 18) ('got: ' + ($names -join ','))
-    $need = @('read','grep','tree','glob','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats','brief')
+    Assert 'tools/list has 17 tools' ($names.Count -eq 17) ('got: ' + ($names -join ','))
+    $need = @('read','grep','tree','glob','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats')
 $missing = @($need | Where-Object { $names -notcontains $_ })
 Assert 'all expected tool names' ($missing.Count -eq 0) ('missing: ' + ($missing -join ','))
 
@@ -768,27 +795,21 @@ $t126 = Get-RespText 126
 Assert 'F1 delete keeps .bak + audit line' (([string]$t126 -match 'deleted existing note') -and $bakOk) ([string]$t126)
 Assert 'F1 path-separator key -> isError' ($resp[124].result.isError -eq $true) (Get-RespText 124)
 Assert 'F1 8000-char value writable' ($resp[125].result.isError -eq $false) (Get-RespText 125)
-$t127 = Get-RespText 127
-Assert 'F3 brief fits default budget' (((([string]$t127).Length -le 4000) -and ([string]$t127 -match '\[zops:brief\]')) -and ([string]$t127 -match 'git: ')) ('len: ' + ([string]$t127).Length)
-$t128 = Get-RespText 128
-Assert 'F3 brief never exceeds small budget' (((([string]$t128).Length -le 700) -and ([string]$t128 -match '\[zops:brief\]'))) ('len: ' + ([string]$t128).Length)
-Assert 'F3 tools/list has brief (18 tools)' (($names.Count -eq 18) -and ($names -contains 'brief')) ('count: ' + $names.Count)
-# R19-1 oracle: real file count of $tmp (no reparse descent), excluding files
-# created after the brief calls ran (none - server only appends the ledger)
-$r19Exp = 0
-$r19stk = New-Object System.Collections.Stack
-$r19stk.Push($tmp)
-while ($r19stk.Count -gt 0) {
-    $r19d = $r19stk.Pop()
-    foreach ($r19e in @(Get-ChildItem -LiteralPath $r19d -Force -ErrorAction SilentlyContinue)) {
-        if ($r19e.PSIsContainer) {
-            if (([int]$r19e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0) { $r19stk.Push($r19e.FullName) }
-        } else { $r19Exp++ }
-    }
-}
+# --- 0.3.13 regressions (round-21: drop brief -> 17 tools + PS5.1 hardening) ---
+Assert 'brief removed: unknown tool -> isError' ($resp[127].result.isError -eq $true) (Get-RespText 127)
+Assert 'tools/list is 17 (no brief)' (($names.Count -eq 17) -and ($names -notcontains 'brief')) ('count: ' + $names.Count)
+$r21bom = if ([System.IO.File]::Exists($r21ps)) { [System.IO.File]::ReadAllBytes($r21ps) } else { @() }
+Assert 'write .ps1 non-ASCII -> UTF-8 BOM' (($r21bom.Length -ge 3) -and ($r21bom[0] -eq 0xEF) -and ($r21bom[1] -eq 0xBB) -and ($r21bom[2] -eq 0xBF)) ('len: ' + $r21bom.Length)
 $t129 = Get-RespText 129
-$r19fc = if ([string]$t129 -match 'files: (\d+)') { [int]$Matches[1] } else { -1 }
-Assert 'R19-1 brief files count excludes junction loops' (($r19fc -ge 0) -and ($r19fc -eq $r19Exp)) ('brief: ' + $r19fc + ', real: ' + $r19Exp)
+Assert 'PS51-F1 status non-git dir clean' ((([string]$t129 -match 'git: not a repository')) -and ([string]$t129 -notmatch 'fatal')) ([string]$t129)
+Assert 'doctor shell powershell line carries version' ([string](Get-RespText 11) -match 'OK\s+shell powershell -> powershell 5\.') ([string](Get-RespText 11))
+# R22-1 regressions (round-22)
+if ($r22ok) {
+    $t130 = Get-RespText 130
+    Assert 'R22-1 staged count uses index column only' ([string]$t130 -match 'dirty 2 file\(s\) \(1 staged\)') ([string]$t130)
+} else {
+    Write-Output 'SKIP  R22-1 git fixture unavailable'
+}
 
 Set-Location ([System.IO.Path]::GetTempPath())
 if ($fail -gt 0) {

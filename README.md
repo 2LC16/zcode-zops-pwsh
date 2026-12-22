@@ -1,6 +1,6 @@
 # zops — token-efficient Windows ops toolkit for ZCode
 
-A single-file PowerShell MCP plugin that gives ZCode agents **16 token-saving tools** for everyday work on Windows: capped file reads, code search, atomic edits, smart command output filtering, secret masking, and more. Every output is budgeted; every failure is honest.
+A single-file PowerShell MCP plugin that gives ZCode agents **17 token-saving tools** for everyday work on Windows: capped file reads, code search, atomic edits, smart command output filtering, secret masking, and more. Every output is budgeted; every failure is honest.
 
 > ~60–90% of an agent's token spend is raw command output and file dumps. zops caps and cleans all of it.
 
@@ -47,13 +47,12 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `glob` | File-name glob enumeration (`**/*.ps1`, `src/**/*.ts`): flat path list, newest first, capped |
 | `run` | Shell runner (cmd/PowerShell/pwsh/bash): capped output with line-number-sampled middle, timeout tree-kill, rtk-style `smart` filtering, dangerous-command gate, secret masking, 90s cross-turn dedup (`force` bypasses) |
 | `edit` | Atomic find/replace with `expected_count` guard — 0 hits or mismatch = error, nothing written |
-| `write` | Create new files with explicit encoding (complements `edit`) |
+| `write` | Create new files with explicit encoding (complements `edit`); `.ps1`/`.psm1` default to utf8-bom so PS 5.1 parses non-ASCII scripts |
 | `diff` | Capped two-file diff via git, coarse fallback without |
 | `outline` | Code skeleton scan: def/class/fn/interface per language, file or dir |
 | `status` | One-call workspace snapshot: git, file totals, largest files, big logs, disk |
 | `doctor` | Environment health: shells, python/git/node, disk, temp, encoding notes |
 | `notes` | Per-workspace scratchpad — one markdown file per note, names-only list (pull content with `get`); 50 notes max, 8000 chars each, rolling `.bak` on set/delete |
-| `brief` | One-shot session-start context pack: git snapshot, file totals + largest, mini tree, entry outlines, notes index, mini doctor — call it first in a new session |
 | `replace` | Multi-file regex replace: dry-run by default, `apply` + `expected_files` writes; regex matching is case-insensitive |
 | `json` | JSON validate/inspect: structure summary, dot-path query, TOON-style lossless tables for uniform arrays |
 | `port` | Port → PID → process name; optional kill with confirm |
@@ -93,10 +92,11 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 ## Testing
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
 ```
 
-110 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes.
+143 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes. `test_ps51.ps1` is the PS 5.1 gate: real-5.1 parser check, PS7-only syntax blacklist scan, and a full suite run under the real 5.1 engine (override the child powershell path with `ZOPS_TEST_PSEXE`).
 
 ## Credits
 
@@ -106,4 +106,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT Non-Commercial (MIT-NC) — see [LICENSE](LICENSE).

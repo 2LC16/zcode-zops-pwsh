@@ -7,7 +7,7 @@
 $ErrorActionPreference = 'Stop'
 
 $script:ServerName = 'zops'
-    $script:ServerVersion = '0.3.12'
+    $script:ServerVersion = '0.3.13'
 $script:DefaultProtocol = '2024-11-05'
 $script:MaxFileBytes = 50MB
 $script:MaxGrepFileBytes = 20MB
@@ -554,9 +554,12 @@ function Find-ShellProgram([string]$want) {
         $cmd = Get-Command bash.exe -ErrorAction SilentlyContinue
         if ($cmd -and $cmd.Source -notlike 'C:\Windows\*') { $candidates += $cmd.Source }
     } elseif ($want -eq 'powershell') {
+        # Prefer the real Windows PowerShell 5.1 in System32: a PATH
+        # 'powershell' may be a shim or a policy-restricted PowerShell 7.
+        $sys51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ([System.IO.File]::Exists($sys51)) { $candidates += $sys51 }
         $cmd = Get-Command powershell.exe -ErrorAction SilentlyContinue
-        if ($cmd) { return @{ prog = $cmd.Source; shell = 'powershell' } }
-        $candidates += @((Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+        if ($cmd -and $cmd.Source -ne $sys51) { $candidates += $cmd.Source }
     } elseif ($want -eq 'cmd') {
         return @{ prog = (Join-Path $env:WINDIR 'System32\cmd.exe'); shell = 'cmd' }
     }
@@ -567,6 +570,12 @@ function Find-ShellProgram([string]$want) {
                 try { $label = 'pwsh ' + (& $c -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null) } catch {}
             } elseif ($want -eq 'bash') {
                 try { $label = 'bash ' + (& $c --version 2>$null | Select-Object -First 1) } catch {}
+            } elseif ($want -eq 'powershell') {
+                # label carries the version so doctor/run output shows which 5.1
+                try {
+                    $pvs = ([string](& $c -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null)).Trim()
+                    if ($pvs -ne '') { $label = 'powershell ' + $pvs }
+                } catch {}
             }
             return @{ prog = $c; shell = $label }
         }
@@ -997,7 +1006,7 @@ function Invoke-ToolRun($toolArgs) {
 
 # ---------- shared helpers for extended tools ----------
 function Get-ZopsCheatSheet {
-    return 'cheatsheet: read(path,offset,limit,tail,max_chars) | grep(pattern,path,include,plain,raw,max_results) | tree(path,depth,max_entries) | glob(pattern,path,max_entries) | run(command,shell[cmd|powershell|pwsh|bash],smart,confirm,raw,timeout_sec,max_chars) | edit(path,find,replace,expected_count,occurrence[first|all]) | write(path,content,overwrite,encoding) | replace(path,pattern,replace,include,apply,expected_files) | diff(a,b,context,max_chars) | outline(path,ext,max_entries) | json(path,query) | status | doctor | notes(action[set|get|list|delete|clear],key,value) | port(port,kill,confirm) | http(url,method,headers,body,timeout_sec,max_chars,insecure) | brief(max_chars) | stats'
+    return 'cheatsheet: read(path,offset,limit,tail,max_chars) | grep(pattern,path,include,plain,raw,max_results) | tree(path,depth,max_entries) | glob(pattern,path,max_entries) | run(command,shell[cmd|powershell|pwsh|bash],smart,confirm,raw,timeout_sec,max_chars) | edit(path,find,replace,expected_count,occurrence[first|all]) | write(path,content,overwrite,encoding) | replace(path,pattern,replace,include,apply,expected_files) | diff(a,b,context,max_chars) | outline(path,ext,max_entries) | json(path,query) | status | doctor | notes(action[set|get|list|delete|clear],key,value) | port(port,kill,confirm) | http(url,method,headers,body,timeout_sec,max_chars,insecure) | stats'
 }
 
 function Find-GitExe {
@@ -1311,6 +1320,9 @@ function Invoke-ToolStatus($toolArgs) {
     if ($git) {
         $gs = ''
         try { $gs = (& $git -C $cwd status --porcelain -b 2>&1 | Out-String).TrimEnd() } catch { $gs = '' }
+        # PS51-F1: PowerShell 7 does not throw on native stderr - the fatal
+        # text would otherwise leak in as a fake branch; treat it as no repo
+        if ($gs -match 'fatal: not a git repository') { $gs = '' }
         if ($gs -ne '') {
             $gl = @(($gs -replace "`r`n", "`n") -split "`n")
             $branch = $gl[0] -replace '^##\s*', ''
@@ -1318,14 +1330,17 @@ function Invoke-ToolStatus($toolArgs) {
             for ($i = 1; $i -lt $gl.Count; $i++) {
                 if ($gl[$i].Trim() -eq '') { continue }
                 $dirty++
-                $st = $gl[$i].Substring(0, [Math]::Min(2, $gl[$i].Length))
-                if ($st -match '[MARTCMD]') { $staged++ }
+                # R22-1: the XY porcelain status has two columns - only the
+                # index column X (1 char) counts as staged; a worktree-only
+                # change (' M', ' D', ...) lives in Y and must not count.
+                $st = $gl[$i].Substring(0, [Math]::Min(1, $gl[$i].Length))
+                if ($st -match '[MARCDT]') { $staged++ }
             }
             [void]$sb.Append("git: $branch | dirty $dirty file(s) ($staged staged)`n")
             $log = ''
             # quoted single token: an unquoted %s gets arg-split by git and dies;
             # stdout only - CRLF warnings on stderr would pollute the line
-            try { $log = (& $git -C $cwd log -1 '--pretty=format:%h %s' | Out-String).TrimEnd() } catch { $log = '' }
+            try { $log = (& $git -C $cwd log -1 '--pretty=format:%h %s' 2>$null | Out-String).TrimEnd() } catch { $log = '' }
             if ($log -ne '') {
                 if ($log.Length -gt 110) { $log = $log.Substring(0, 110) + ' ...' }
                 [void]$sb.Append("last: $log`n")
@@ -1668,7 +1683,12 @@ function Invoke-ToolWrite($toolArgs) {
     $content = Get-ArgString $toolArgs 'content'
     if ($content.Length -gt 200000) { throw "content too long ($($content.Length) chars, limit 200000)" }
     $encName = (Get-ArgString $toolArgs 'encoding').ToLowerInvariant()
-    if ($encName -eq '') { $encName = 'utf8' }
+    if ($encName -eq '') {
+        # .ps1/.psm1 default to utf8-bom: PS 5.1 parses BOM-less scripts as
+        # ANSI/GBK, so non-ASCII PowerShell scripts need the BOM to survive
+        $wext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
+        if ($wext -eq '.ps1' -or $wext -eq '.psm1') { $encName = 'utf8-bom' } else { $encName = 'utf8' }
+    }
     $enc = switch ($encName) {
         'utf8' { New-Object System.Text.UTF8Encoding($false) }
         'utf8-bom' { New-Object System.Text.UTF8Encoding($true) }
@@ -2014,121 +2034,6 @@ function Invoke-ToolHttp($toolArgs) {
     }
 }
 
-# ---------- tool: brief ----------
-# F3 (0.3.12): one-shot session-start context pack. Composes existing
-# internals (git snapshot, capped file walk, tree walker, outline, notes,
-# doctor checks) and fits the result into max_chars - never exceeded.
-function Invoke-ToolBrief($toolArgs) {
-    $maxChars = Get-ArgInt $toolArgs 'max_chars' 4000
-    if ($maxChars -lt 500) { $maxChars = 500 }
-    $cwd = (Get-Location).Path
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append("[zops:brief] one-shot context pack for $(Get-DisplayPath $cwd)`n")
-
-    # git: branch + dirty count + last 3 commits (same porcelain pattern as status)
-    $git = Find-GitExe
-    if ($git) {
-        $gs = ''
-        try { $gs = (& $git -C $cwd status --porcelain -b 2>&1 | Out-String).TrimEnd() } catch { $gs = '' }
-        if ($gs -ne '') {
-            $gl = @(($gs -replace "`r`n", "`n") -split "`n")
-            $branch = $gl[0] -replace '^##\s*', ''
-            $dirty = 0
-            for ($i = 1; $i -lt $gl.Count; $i++) { if ($gl[$i].Trim() -ne '') { $dirty++ } }
-            [void]$sb.Append("git: $branch | dirty $dirty file(s)`n")
-            try { $log = (& $git -C $cwd log -3 '--pretty=format:%h %s' | Out-String).TrimEnd() } catch { $log = '' }
-            if ($log -ne '') { [void]$sb.Append(($log -replace "`r`n", "`n") + "`n") }
-        } else {
-            [void]$sb.Append("git: not a repository`n")
-        }
-    } else {
-        [void]$sb.Append("git: git.exe not found`n")
-    }
-
-    # files: total + largest top5 (same capped walk as status)
-    $skip = @('node_modules', '.git', 'dist', 'target', '__pycache__', '.venv', 'venv', '.zcode')
-    $totalFiles = 0; $totalBytes = [long]0
-    $largest = New-Object System.Collections.ArrayList
-    $stack = New-Object System.Collections.Stack
-    $stack.Push($cwd)
-    $scanned = 0
-    while ($stack.Count -gt 0 -and $scanned -lt 8000) {
-        $dir = $stack.Pop()
-        try { $subs = @(Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 800) } catch { continue }
-        foreach ($e in $subs) {
-            if ($scanned -ge 8000) { break }
-            if ($e.PSIsContainer) {
-                # R19-1: skip reparse points (R14-7 parity with glob) - a
-                # self-referencing junction would double-count every file
-                # under it and inflate the stats.
-                if (($skip -notcontains $e.Name.ToLowerInvariant()) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0)) { $stack.Push($e.FullName) }
-                continue
-            }
-            $scanned++; $totalFiles++; $totalBytes += $e.Length
-            if ($e.Length -gt 0) { $largest.Add([pscustomobject]@{ size = $e.Length; path = $e.FullName }) | Out-Null }
-        }
-    }
-    [void]$sb.Append("files: $totalFiles (cap 8000), $([Math]::Round($totalBytes / 1MB, 1)) MB`n")
-    $top = @($largest | Sort-Object size -Descending | Select-Object -First 5)
-    foreach ($p in $top) { [void]$sb.Append("  $([Math]::Round($p.size / 1KB, 1)) KB  $(Get-DisplayPath $p.path)`n") }
-
-    # tree depth 2 via the tree walker (capped)
-    $script:TreeCount = 0
-    $tout = New-Object System.Collections.Generic.List[string]
-    $tskip = New-Object System.Collections.Generic.List[string]
-    foreach ($s2 in ($skip -split ',')) { $t2 = $s2.Trim().ToLowerInvariant(); if ($t2 -ne '') { $tskip.Add($t2) } }
-    [void](Add-TreeLevel -dir $cwd -level 1 -maxDepth 2 -prefix '' -out $tout -maxEntries 60 -include '' -skip $tskip -hidden $false)
-    [void]$sb.Append("tree:`n")
-    foreach ($tl in $tout) { [void]$sb.Append($tl + "`n") }
-
-    # entry files: first 2 existing candidates get an outline (md headers work;
-    # unsupported extensions are skipped silently)
-    $found = 0
-    foreach ($cand in @('README.md', 'README', 'AGENTS.md', 'package.json', 'plugin.json')) {
-        if ($found -ge 2) { break }
-        $cpath = Join-Path $cwd $cand
-        if ([System.IO.File]::Exists($cpath)) {
-            try {
-                # pscustomobject, not hashtable: Get-ArgString reads via
-                # PSObject.Properties, which does not expose hashtable keys
-                $oa = [pscustomobject]@{ path = $cpath; max_entries = 15; max_chars = 900 }
-                $ot = Invoke-ToolOutline $oa
-                [void]$sb.Append($ot + "`n")
-                $found++
-            } catch {}
-        }
-    }
-
-    # notes index: names + bytes (F1 store)
-    try {
-        $nfiles = @(Get-NoteFiles)
-        if ($nfiles.Count -eq 0) {
-            [void]$sb.Append("notes: (empty)`n")
-        } else {
-            $names = @($nfiles | ForEach-Object { $_.BaseName + ' (' + $_.Length + 'b)' })
-            [void]$sb.Append('notes: ' + ($names -join ', ') + "`n")
-        }
-    } catch { [void]$sb.Append("notes: (unavailable)`n") }
-
-    # doctor mini: one status word per critical shell/tool
-    $dparts = @()
-    $dparts += ('cmd=' + $(if (Test-Path (Join-Path $env:WINDIR 'System32\cmd.exe')) { 'OK' } else { 'MISSING' }))
-    $dparts += ('powershell=' + $(if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { 'OK' } else { 'MISSING' }))
-    $gitOk = if (Get-Command git.exe -ErrorAction SilentlyContinue) { 'OK' } elseif (Find-GitExe) { 'OK (not on PATH)' } else { 'MISSING' }
-    $dparts += ('git=' + $gitOk)
-    [void]$sb.Append('doctor: ' + ($dparts -join ' | ') + "`n")
-
-    # budget: run-style head/tail window, strictly inside max_chars
-    $text = $sb.ToString().TrimEnd()
-    if ($text.Length -gt $maxChars) {
-        $head = [Math]::Floor($maxChars * 0.6)
-        $tailN = $maxChars - $head - 120
-        $omitted = $text.Length - $head - $tailN
-        $text = $text.Substring(0, $head) + "`n[zops] ... $omitted chars omitted (raise max_chars) ...`n" + $text.Substring($text.Length - $tailN)
-    }
-    return $text
-}
-
 # ---------- tool: stats ----------
 function Invoke-ToolStats($toolArgs) {
     $dir = Join-Path (Get-ZopsDataDir) 'stats'
@@ -2216,10 +2121,10 @@ $script:Tools = @(
     },
     @{
         name        = 'run'
-        description = 'PREFERRED over native Bash for one-shot commands. Native Bash ONLY for background tasks, commands that may exceed 25s, or interactive/proprietary-panel operations. Run a command with a timeout and capped output (long line-shaped output: head + line-number-sampled middle + tail; otherwise head+tail). shell=cmd by default (matches the session shell); shell=powershell, shell=pwsh (PowerShell 7, if installed) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
+        description = 'PREFERRED over native Bash for one-shot commands. Native Bash ONLY for background tasks, commands that may exceed 25s, or interactive/proprietary-panel operations. Run a command with a timeout and capped output (long line-shaped output: head + line-number-sampled middle + tail; otherwise head+tail). shell=cmd by default (matches the session shell); shell=powershell (Windows PowerShell 5.1), shell=pwsh (PowerShell 7, if installed) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
         inputSchema = Build-InputSchema -Required @('command') -Props ([ordered]@{
                 'command'     = [ordered]@{ type = 'string'; description = 'The command to run.' }
-                'shell'       = [ordered]@{ type = 'string'; description = 'auto (cmd) | cmd | powershell | pwsh | bash. Default auto=cmd.' }
+                'shell'       = [ordered]@{ type = 'string'; description = 'auto (cmd) | cmd | powershell (Windows PowerShell 5.1) | pwsh (PowerShell 7) | bash. Default auto=cmd.' }
                 'timeout_sec' = [ordered]@{ type = 'number'; description = 'Kill the process after N seconds, 1-600. Default 60.' }
                 'max_chars'   = [ordered]@{ type = 'number'; description = 'Output char budget. Default 6000.' }
                 'cwd'         = [ordered]@{ type = 'string'; description = 'Working directory. Default: session cwd.' }
@@ -2293,7 +2198,7 @@ $script:Tools = @(
     },
     @{
         name        = 'write'
-        description = 'Create a new file (or overwrite with overwrite:true) with explicit encoding (utf8 default, utf8-bom/utf16/gb18030). Creates parent directories automatically. Complements edit, which only modifies existing files.'
+        description = 'Create a new file (or overwrite with overwrite:true) with explicit encoding (utf8 default, utf8-bom/utf16/gb18030). .ps1/.psm1 default to utf8-bom so PS 5.1 parses non-ASCII scripts correctly. Creates parent directories automatically. Complements edit, which only modifies existing files.'
         inputSchema = Build-InputSchema -Required @('path', 'content') -Props ([ordered]@{
                 'path'      = [ordered]@{ type = 'string'; description = 'File to create. Parent dirs are created as needed.' }
                 'content'   = [ordered]@{ type = 'string'; description = 'Full file content. Max 200000 chars.' }
@@ -2348,13 +2253,6 @@ $script:Tools = @(
         name        = 'stats'
         description = 'Token-saving ledger: per-tool call counts and output chars (last 14 days), estimated tokens (~chars/4), per-day breakdown. Proves how much zops saves.'
         inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{})
-    },
-    @{
-        name        = 'brief'
-        description = 'One-shot session-start context pack; call this first in a new session. Combines git branch/dirty/last 3 commits, file totals + largest top5, a depth-2 tree (capped), entry-file outlines (README/AGENTS/package.json, first 2), notes names+sizes and a mini doctor - all fitted to max_chars (default 4000), never exceeded.'
-        inputSchema = Build-InputSchema -Required @() -Props ([ordered]@{
-                'max_chars' = [ordered]@{ type = 'number'; description = 'Output char budget. Default 4000 (min 500).' }
-            })
     }
 )
 
@@ -2402,7 +2300,6 @@ function Invoke-ToolCall([string]$toolName, $toolArgs) {
         'port' { return (Invoke-ToolPort $toolArgs) }
         'http' { return (Invoke-ToolHttp $toolArgs) }
         'stats' { return (Invoke-ToolStats $toolArgs) }
-        'brief' { return (Invoke-ToolBrief $toolArgs) }
         default { throw "unknown tool: $toolName" }
     }
 }

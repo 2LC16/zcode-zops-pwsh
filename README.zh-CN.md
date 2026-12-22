@@ -101,4 +101,4 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionP
 
 ## 许可
 
-MIT 非商业（MIT-NC），见 [LICENSE](LICENSE)。
+MIT + NO CLAUDE 许可（MITNC-1.0），见 [LICENSE](LICENSE)。

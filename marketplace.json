@@ -16,7 +16,7 @@
                                        "source":  "url",
                                        "type":  "zip",
                                        "url":  "https://raw.githubusercontent.com/2LC16/zcode-zops-pwsh/main/dist/plugin.zip",
-                                       "sha256":  "6bab9df6b85db33e30a6f23851b90aa31a7f77ecb6fcfb2b14f344634bb6381e",
+                                       "sha256":  "d078d7ae9049bbbe41ae7a359a2b7ce63bea1f5cf834ff2178df604b896ce3c5",
                                        "path":  "zcode-zops-pwsh"
                                    },
                         "displayName":  "zcode-zops to Windows",

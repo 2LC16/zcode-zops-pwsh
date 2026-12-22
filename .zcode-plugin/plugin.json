@@ -9,7 +9,7 @@
   "author": {
     "name": "2LC16"
   },
-  "license": "MIT-NC",
+  "license": "LicenseRef-MITNC-1.0",
   "mcpServers": {
     "zcode-zops-pwsh": {
       "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",

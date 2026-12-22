@@ -456,11 +456,81 @@ if ($gitExe) {
         $reqs += (Req 130 'status' @{ path = $r22repo })
     } catch { $r22ok = $false }
 }
+# R25-A fixture: 5 real files + a self-junction loop; status must count 5.
+# r25aOk guards against silently passing when the environment cannot make
+# junctions (mklink failure -> explicit SKIP instead of a vacuous green).
+$r25a = Join-Path $tmp 'r25a'
+[void][System.IO.Directory]::CreateDirectory($r25a)
+for ($k25 = 1; $k25 -le 5; $k25++) { [System.IO.File]::WriteAllText((Join-Path $r25a ('f' + $k25 + '.txt')), 'x', (New-Object System.Text.UTF8Encoding($false))) }
+$null = & cmd /c ('mklink /J "' + (Join-Path $r25a 'self') + '" "' + (Join-Path $r25a 'self') + '"')
+$r25aOk = $false
+try {
+    $r25j = Get-Item -LiteralPath (Join-Path $r25a 'self') -Force -ErrorAction Stop
+    if (([int]$r25j.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) { $r25aOk = $true }
+} catch { $r25aOk = $false }
+if ($r25aOk) { $reqs += (Req 131 'status' @{ path = $r25a }) } else { Write-Output '[suite] junction unsupported here, R25-A assert will SKIP' }
+# R25-D fixture: mixed EOL (CRLF line + LF line) - unrelated lines must keep
+# their exact EOL bytes; expected result is "a\r\nB\nc"
+$r25mix = Join-Path $tmp 'r25mix.txt'
+[System.IO.File]::WriteAllText($r25mix, ('a' + [char]13 + [char]10 + 'b' + [char]10 + 'c'), (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 132 'edit' @{ path = $r25mix; find = 'b'; replace = 'B' })
+# R25-E fixture: $& in the replacement must stay literal (no group expansion)
+$r25e = Join-Path $tmp 'r25e.txt'
+[System.IO.File]::WriteAllText($r25e, 'abc', (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 133 'replace' @{ path = $r25e; pattern = 'b'; replace = '$&'; apply = 1 })
+# R25-C fixture: shell=bash must survive a space-containing TEMP (the server
+# writes its temp .sh there). Guarded so a bash-less machine SKIPs honestly.
+$bashExe = $null
+$bcmd = Get-Command bash.exe -ErrorAction SilentlyContinue
+if ($bcmd -and $bcmd.Source -notlike 'C:\Windows\*') { $bashExe = $bcmd.Source }
+if (-not $bashExe) {
+    foreach ($bc in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\bin\bash.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\Git\usr\bin\bash.exe'), 'C:\Program Files\Git\bin\bash.exe', 'D:\PortableGit\bin\bash.exe')) {
+        if ([System.IO.File]::Exists($bc)) { $bashExe = $bc; break }
+    }
+}
+$r25bashOk = $false
+if ($bashExe) {
+    $r25bashOk = $true
+    $reqs += (Req 134 'run' @{ command = 'echo BASH-SPACE-OK'; shell = 'bash'; timeout_sec = 20; cwd = $tmp })
+} else {
+    Write-Output '[suite] bash not installed, R25-C assert will SKIP'
+}
+# P5 fixtures: outline .ps1 must go through the in-box AST (function + param +
+# class), and a syntactically broken .ps1 must fall back to the regex scan with
+# an explicit ast-failed note instead of returning nothing.
+$r26ps = Join-Path $tmp 'r26ast.ps1'
+$r26body = 'function Get-Thing {' + "`n" + '    param([string]$Name)' + "`n" + '    return $Name' + "`n" + '}' + "`n" + 'class Widget {' + "`n" + '    [string]$Id' + "`n" + '}' + "`n"
+[System.IO.File]::WriteAllText($r26ps, $r26body, (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 140 'outline' @{ path = $r26ps })
+$r26bad = Join-Path $tmp 'r26bad.ps1'
+[System.IO.File]::WriteAllText($r26bad, 'function Broken {' + "`n" + 'class Nope' + "`n", (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 141 'outline' @{ path = $r26bad })
+# MS1-5 fixtures (fix round): a lone-CR .ps1 (function on parser line 3) and an
+# LF file with one mixed lone CR - the AST branch used to drop/mislabel lines.
+$r28cr = Join-Path $tmp 'r28cr.ps1'
+[System.IO.File]::WriteAllText($r28cr, ('# head' + [char]13 + '# next' + [char]13 + 'function Get-CrThing {' + [char]13 + '    param($v)' + [char]13 + '}' + [char]13), (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 142 'outline' @{ path = $r28cr })
+$r28mix = Join-Path $tmp 'r28mix.ps1'
+[System.IO.File]::WriteAllText($r28mix, ('# a' + [char]13 + '# b' + "`n" + 'class CrMix {' + "`n" + '}' + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+$reqs += (Req 143 'outline' @{ path = $r28mix })
+# P7: without ZOPS_PACK the tool must be absent from tools/list (main run has it
+# at 17 already) and a blind call must refuse with the opt-in hint.
+$reqs += (Req 150 'pack' @{ path = $tmp })
 [System.IO.File]::WriteAllLines($inFile, $reqs, (New-Object System.Text.UTF8Encoding($false)))
 
 # --- run the server (stdin/stdout/stderr via file redirect; deterministic) ---
+# R25-C: give the server a TEMP path that CONTAINS A SPACE so the bash branch
+# is actually exercised; restored right after spawn (the child inherited it).
+$oldTemp = $env:TEMP
+$oldTmp = $env:TMP
+$spaceTemp = Join-Path $tmp 'r25 sp'
+[void][System.IO.Directory]::CreateDirectory($spaceTemp)
+$env:TEMP = $spaceTemp
+$env:TMP = $spaceTemp
 $cmdLine = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $inFile + '" > "' + $outFile + '" 2> "' + $errFile + '"'
 $proc = Start-Process cmd -ArgumentList $cmdLine -PassThru -WindowStyle Hidden
+$env:TEMP = $oldTemp
+$env:TMP = $oldTmp
 if (-not $proc.WaitForExit(180000)) {
     try { $proc.Kill() } catch {}
     $dump = 'E:\Zcode Work\temp\hang-dump'
@@ -507,7 +577,7 @@ function Assert([string]$name, [bool]$cond, [string]$detail) {
 }
 
 # --- assertions ---
- Assert 'initialize version 0.3.13' ($resp[1].result.serverInfo.version -eq '0.3.13') ([string]$resp[1].result.serverInfo.version)
+ Assert 'initialize version 0.4.0' ($resp[1].result.serverInfo.version -eq '0.4.0') ([string]$resp[1].result.serverInfo.version)
 $names = @($resp[2].result.tools | ForEach-Object { $_.name })
     Assert 'tools/list has 17 tools' ($names.Count -eq 17) ('got: ' + ($names -join ','))
     $need = @('read','grep','tree','glob','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats')
@@ -810,6 +880,233 @@ if ($r22ok) {
 } else {
     Write-Output 'SKIP  R22-1 git fixture unavailable'
 }
+# --- R25 regressions (A junction stats, C bash space-TEMP, D mixed-EOL, E literal replace) ---
+if ($r25aOk) {
+    $t131 = Get-RespText 131
+    $r25fc = if ([string]$t131 -match 'files: (\d+) scanned') { [int]$Matches[1] } else { -1 }
+    Assert 'R25-A status files count excludes junction loops' ($r25fc -eq 5) ('files: ' + $r25fc + ' | ' + ([string]$t131))
+} else {
+    Write-Output 'SKIP  R25-A junction unsupported here'
+}
+if ($r25bashOk) {
+    $t134 = Get-RespText 134
+    Assert 'R25-C shell=bash survives space in TEMP' ([string]$t134 -match 'BASH-SPACE-OK') ([string]$t134)
+} else {
+    Write-Output 'SKIP  R25-C bash not installed'
+}
+$r25want = 'a' + [char]13 + [char]10 + 'B' + [char]10 + 'c'
+$r25got = if ([System.IO.File]::Exists($r25mix)) { [System.IO.File]::ReadAllText($r25mix) } else { '' }
+Assert 'R25-D mixed-EOL edit keeps unrelated EOL bytes' ($r25got -ceq $r25want) ('got char-codes: ' + (($r25got.ToCharArray() | ForEach-Object { [int]$_ }) -join ','))
+$r25eText = if ([System.IO.File]::Exists($r25e)) { [System.IO.File]::ReadAllText($r25e) } else { '' }
+Assert 'R25-E replace replacement is literal (dollar-amp kept)' ($r25eText -ceq 'a$&c') ('got: ' + $r25eText)
+
+# --- P5 (milestone): .ps1 outline via in-box AST ---
+$t140 = Get-RespText 140
+Assert 'P5 outline .ps1 AST catches function+param+class' (((([string]$t140 -match 'Get-Thing') -and ([string]$t140 -match 'param\(')) -and ([string]$t140 -match 'class Widget')) -and ([string]$t140 -notmatch 'ast-failed')) ([string]$t140)
+$t141 = Get-RespText 141
+Assert 'P5 outline .ps1 parse-error falls back to regex with note' ((([string]$t141 -match 'ast-failed') -and ([string]$t141 -match 'function Broken'))) ([string]$t141)
+# --- MS1-5 (fix round): AST outline line numbers on lone-CR / mixed-EOL files ---
+$t142 = Get-RespText 142
+Assert 'MS1-5 outline lone-CR .ps1 keeps parser line numbers' ((((($t142 -match '(?m)^3: function Get-CrThing') -and ($t142 -match '(?m)^4: param\(\$v\)')) -and ($t142 -notmatch 'no definitions matched'))) -and ($t142 -notmatch 'ast-failed')) ([string]$t142)
+$t143 = Get-RespText 143
+Assert 'MS1-5 outline mixed-CR .ps1 class line not mislabeled' ((((($t143 -match '(?m)^3: class CrMix') -and ($t143 -notmatch '(?m)^3: \}')) -and ($t143 -notmatch 'no definitions matched'))) -and ($t143 -notmatch 'ast-failed')) ([string]$t143)
+
+# --- P4 (milestone): read-only mode gate, second server run with ZOPS_READONLY=1 ---
+$roIn = Join-Path $tmp 'ro-in.jsonl'
+$roOut = Join-Path $tmp 'ro-out.jsonl'
+$roErr = Join-Path $tmp 'ro-err.txt'
+$reqsRo = @()
+$reqsRo += '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'
+$reqsRo += '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+$reqsRo += (Req 3 'edit' @{ path = $plain; find = 'alpha'; replace = 'nope' })
+$roNew = Join-Path $tmp 'ro-created.txt'
+$reqsRo += (Req 4 'write' @{ path = $roNew; content = 'should not exist' })
+$reqsRo += (Req 5 'replace' @{ path = $tmp; pattern = 'gamma'; replace = 'G'; include = 'plain.txt'; apply = 1 })
+$reqsRo += (Req 6 'replace' @{ path = $tmp; pattern = 'alpha'; replace = 'X'; include = 'plain.txt' })
+$reqsRo += (Req 7 'notes' @{ action = 'set'; key = 'ro-test'; value = 'x' })
+$reqsRo += (Req 8 'notes' @{ action = 'list' })
+[System.IO.File]::WriteAllLines($roIn, $reqsRo, (New-Object System.Text.UTF8Encoding($false)))
+$oldRo = $env:ZOPS_READONLY
+$env:ZOPS_READONLY = '1'
+$cmdRo = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $roIn + '" > "' + $roOut + '" 2> "' + $roErr + '"'
+$procRo = Start-Process cmd -ArgumentList $cmdRo -PassThru -WindowStyle Hidden
+if ($null -ne $oldRo -and $oldRo -ne '') { $env:ZOPS_READONLY = $oldRo } else { Remove-Item Env:\ZOPS_READONLY -ErrorAction SilentlyContinue }
+if (-not $procRo.WaitForExit(60000)) { try { $procRo.Kill() } catch {} }
+$roText = ''
+for ($roTry = 0; $roTry -lt 10; $roTry++) {
+    try { $roText = [System.IO.File]::ReadAllText($roOut, [System.Text.Encoding]::UTF8); break } catch { Start-Sleep -Milliseconds 500 }
+}
+$respRo = @{}
+foreach ($line in @(($roText -replace "`r`n", "`n") -split "`n")) {
+    if ($line.Trim() -eq '') { continue }
+    try { $m = ConvertFrom-Json $line; $respRo[[int]$m.id] = $m } catch {}
+}
+function Get-RoText([int]$id) {
+    $m = $respRo[$id]
+    if ($null -eq $m) { return $null }
+    return [string]$m.result.content[0].text
+}
+$roReady = ($respRo.Count -ge 7)
+Assert 'P4 ro-mode server answered all requests' ($roReady) ('responses: ' + $respRo.Count)
+Assert 'P4 ro edit refused' ((($respRo[3].result.isError -eq $true)) -and ((Get-RoText 3) -match 'read-only')) (Get-RoText 3)
+Assert 'P4 ro write refused and file not created' ((($respRo[4].result.isError -eq $true)) -and ((Get-RoText 4) -match 'read-only') -and (-not [System.IO.File]::Exists($roNew))) (Get-RoText 4)
+Assert 'P4 ro replace apply refused' ((($respRo[5].result.isError -eq $true)) -and ((Get-RoText 5) -match 'read-only')) (Get-RoText 5)
+$tRo6 = Get-RoText 6
+Assert 'P4 ro replace dry-run still allowed' ((($respRo[6].result.isError -eq $false)) -and (([string]$tRo6 -match 'DRY-RUN'))) ([string]$tRo6)
+Assert 'P4 ro notes set refused' ((($respRo[7].result.isError -eq $true)) -and ((Get-RoText 7) -match 'read-only')) (Get-RoText 7)
+$tRo8 = Get-RoText 8
+Assert 'P4 ro notes list still allowed' ((($respRo[8].result.isError -eq $false)) -and (([string]$tRo8 -match 'zops:notes'))) ([string]$tRo8)
+$roTools = @($respRo[2].result.tools | ForEach-Object { $_.name + '|' + $_.description })
+$roMarked = @($roTools | Where-Object { $_ -match 'READ-ONLY MODE' } | ForEach-Object { (($_ -split '\|')[0]).Trim() })
+$roMarkedSorted = (@($roMarked | Sort-Object)) -join ','
+Assert 'P4 ro tools/list marks the 4 write tools' ((($roTools.Count -eq 17) -and ($roMarkedSorted -ceq 'edit,notes,replace,write'))) ('count: ' + $roTools.Count + ' sorted: ' + $roMarkedSorted)
+
+# --- P7 (milestone): conditional pack tool, third server run with ZOPS_PACK=1 ---
+Assert 'P7 pack disabled without opt-in -> isError' ((($resp[150].result.isError -eq $true)) -and ((Get-RespText 150) -match 'pack is disabled')) (Get-RespText 150)
+$pkRoot = Join-Path $tmp 'pkrepo'
+[void][System.IO.Directory]::CreateDirectory((Join-Path $pkRoot 'ignored'))
+$u8n = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot '.gitignore'), ('ignored/' + "`n" + '*.log' + "`n" + '# cmt'), $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot 'a.txt'), 'PACKMARKER123 alpha content', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot 'b.py'), ('def beta():' + "`n" + '    return 1'), $u8n)
+$pkIgnFile = Join-Path (Join-Path $pkRoot 'ignored') 'skipme.txt'
+[System.IO.File]::WriteAllText($pkIgnFile, 'IGNOREDSHOULDNOTAPPEAR', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot 'app.log'), 'LOGSHOULDNOTAPPEAR', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot 'id_rsa'), 'KEYSHOULDNOTAPPEAR', $u8n)
+$pkBytes = New-Object byte[] 64
+$pkBytes[0] = 77; $pkBytes[1] = 90
+[System.IO.File]::WriteAllBytes((Join-Path $pkRoot 'fake.bin'), $pkBytes)
+$pkIn = Join-Path $tmp 'pk-in.jsonl'
+$pkOut = Join-Path $tmp 'pk-out.jsonl'
+$pkErr = Join-Path $tmp 'pk-err.txt'
+$pkD1 = Join-Path $tmp 'pk-digest.md'
+$pkD2 = Join-Path $tmp 'pk-struct.md'
+$pkD3 = Join-Path $tmp 'pk-ovr.md'
+# MS1-3/MS1-6 fixture: slash directory pattern ('sub/build') and a bare-name
+# pattern ('out') that must not swallow the ordinary file 'checkout'
+$pkRoot2 = Join-Path $tmp 'pkrepo2'
+[void][System.IO.Directory]::CreateDirectory((Join-Path $pkRoot2 'sub'))
+[System.IO.File]::WriteAllText((Join-Path $pkRoot2 '.gitignore'), ('sub/build' + "`n" + 'out' + "`n"), $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot2 'sub\build'), 'SLASHDIR-CONTENT', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot2 'checkout'), 'CHECKOUT-CONTENT', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot2 'out'), 'OUTFILE-CONTENT', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $pkRoot2 'z.txt'), 'ZCONTENT-MS1', $u8n)
+$pkD4 = Join-Path $tmp 'pk-digest4.md'
+# MS1-2 fixture: forward-slash out path inside the repo (used to self-embed)
+$pkSlashOut = ($pkRoot -replace '\\', '/') + '/pk-slash.md'
+$reqsPk = @()
+$reqsPk += '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'
+$reqsPk += '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+$reqsPk += (Req 3 'pack' @{ path = $pkRoot; out = $pkD1; mode = 'full' })
+$reqsPk += (Req 4 'pack' @{ path = $pkRoot; out = $pkD2; mode = 'structure' })
+$reqsPk += (Req 5 'pack' @{ path = $pkRoot; out = $pkD3 })
+$reqsPk += (Req 6 'pack' @{ path = $pkRoot; out = $pkD3 })
+# MS1-1: no out at all -> documented default <root>\<leaf>.zops-pack.md
+$reqsPk += (Req 7 'pack' @{ path = $pkRoot })
+# MS1-2: slash-style out written twice (2nd with overwrite) must not embed itself
+$reqsPk += (Req 8 'pack' @{ path = $pkRoot; out = $pkSlashOut })
+$reqsPk += (Req 9 'pack' @{ path = $pkRoot; out = $pkSlashOut; overwrite = 1 })
+# MS1-3 + MS1-6: gitignore semantics on pkrepo2
+$reqsPk += (Req 10 'pack' @{ path = $pkRoot2; out = $pkD4 })
+[System.IO.File]::WriteAllLines($pkIn, $reqsPk, $u8n)
+$oldPk = $env:ZOPS_PACK
+$env:ZOPS_PACK = '1'
+$cmdPk = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $pkIn + '" > "' + $pkOut + '" 2> "' + $pkErr + '"'
+$procPk = Start-Process cmd -ArgumentList $cmdPk -PassThru -WindowStyle Hidden
+if ($null -ne $oldPk -and $oldPk -ne '') { $env:ZOPS_PACK = $oldPk } else { Remove-Item Env:\ZOPS_PACK -ErrorAction SilentlyContinue }
+if (-not $procPk.WaitForExit(60000)) { try { $procPk.Kill() } catch {} }
+$pkText = ''
+for ($pkTry = 0; $pkTry -lt 10; $pkTry++) {
+    try { $pkText = [System.IO.File]::ReadAllText($pkOut, [System.Text.Encoding]::UTF8); break } catch { Start-Sleep -Milliseconds 500 }
+}
+$respPk = @{}
+foreach ($line in @(($pkText -replace "`r`n", "`n") -split "`n")) {
+    if ($line.Trim() -eq '') { continue }
+    try { $m = ConvertFrom-Json $line; $respPk[[int]$m.id] = $m } catch {}
+}
+$pkNames = @($respPk[2].result.tools | ForEach-Object { $_.name })
+Assert 'P7 pack tools/list adds pack (18)' ((($pkNames.Count -eq 18) -and ($pkNames -contains 'pack'))) ('count: ' + $pkNames.Count)
+$pkDigest = ''
+if ([System.IO.File]::Exists($pkD1)) { $pkDigest = [System.IO.File]::ReadAllText($pkD1, [System.Text.Encoding]::UTF8) }
+Assert 'P7 pack full digest: header + token estimate + embedded content' ((($respPk[3].result.isError -eq $false)) -and ($pkDigest.Contains('zops pack digest')) -and ($pkDigest.Contains('estimated tokens')) -and ($pkDigest.Contains('PACKMARKER123'))) ('err: ' + [string]$respPk[3].result.content[0].text)
+$pkDigest2 = ''
+if ([System.IO.File]::Exists($pkD2)) { $pkDigest2 = [System.IO.File]::ReadAllText($pkD2, [System.Text.Encoding]::UTF8) }
+Assert 'P7 pack skips gitignored+credentials+binary (counted)' ((($pkDigest.Contains('files: 3 included')) -and ($pkDigest.Contains('2 gitignored')) -and ($pkDigest.Contains('1 credential-shaped')) -and ($pkDigest.Contains('1 binary'))) -and (-not ($pkDigest.Contains('IGNOREDSHOULDNOTAPPEAR') -or $pkDigest.Contains('LOGSHOULDNOTAPPEAR') -or $pkDigest.Contains('KEYSHOULDNOTAPPEAR') -or $pkDigest.Contains('fake.bin')))) ('digest head: ' + $pkDigest.Substring(0, [Math]::Min(300, $pkDigest.Length)))
+Assert 'P7 pack structure mode lists paths without content' ((($respPk[4].result.isError -eq $false)) -and ($pkDigest2.Contains('## FILE a.txt')) -and (-not $pkDigest2.Contains('PACKMARKER123'))) ('digest2 head: ' + $pkDigest2.Substring(0, [Math]::Min(300, $pkDigest2.Length)))
+$tPk6 = $null
+if ($null -ne $respPk[6]) { $tPk6 = [string]$respPk[6].result.content[0].text }
+Assert 'P7 pack refuses overwrite without flag' ((($respPk[5].result.isError -eq $false)) -and (($respPk[6].result.isError -eq $true)) -and ($tPk6 -match 'digest file exists')) ([string]$tPk6)
+
+# --- MS1-1/2/3/6 (fix round): pack out-arg and gitignore matching regressions ---
+$tPk7 = $null
+if ($null -ne $respPk[7]) { $tPk7 = [string]$respPk[7].result.content[0].text }
+$pkDefault = Join-Path $pkRoot 'pkrepo.zops-pack.md'
+$pkDefTxt = ''
+if ([System.IO.File]::Exists($pkDefault)) { $pkDefTxt = [System.IO.File]::ReadAllText($pkDefault, [System.Text.Encoding]::UTF8) }
+Assert 'MS1-1 pack without out writes <root>\<leaf>.zops-pack.md' ((((($respPk[7]) -and ($respPk[7].result.isError -eq $false)) -and ($pkDefTxt.Contains('## FILE a.txt'))) -and ($tPk7 -match 'pkrepo\.zops-pack\.md')) -and (-not $pkDefTxt.Contains('## FILE pkrepo.zops-pack.md'))) ('err7: ' + [string]$tPk7)
+$pkSelfPath = Join-Path $pkRoot 'pk-slash.md'
+$pkSelf = ''
+if ([System.IO.File]::Exists($pkSelfPath)) { $pkSelf = [System.IO.File]::ReadAllText($pkSelfPath, [System.Text.Encoding]::UTF8) }
+$tPk9 = $null
+if ($null -ne $respPk[9]) { $tPk9 = [string]$respPk[9].result.content[0].text }
+Assert 'MS1-2 slash-style out normalizes and never self-embeds' ((((($respPk[8].result.isError -eq $false) -and ($respPk[9].result.isError -eq $false)) -and ($pkSelf.Contains('## FILE a.txt'))) -and (-not $pkSelf.Contains('## FILE pk-slash.md'))) -and ($tPk9 -match [regex]::Escape($pkSelfPath))) ('err9: ' + [string]$tPk9 + ' self: ' + $pkSelf.Substring(0, [Math]::Min(200, $pkSelf.Length)))
+$pkD4Txt = ''
+if ([System.IO.File]::Exists($pkD4)) { $pkD4Txt = [System.IO.File]::ReadAllText($pkD4, [System.Text.Encoding]::UTF8) }
+Assert 'MS1-3 slash gitignore pattern sub/build ignored' (((($respPk[10].result.isError -eq $false)) -and (-not $pkD4Txt.Contains('SLASHDIR-CONTENT'))) -and (-not $pkD4Txt.Contains('## FILE sub\build'))) ('digest4: ' + $pkD4Txt.Substring(0, [Math]::Min(200, $pkD4Txt.Length)))
+Assert 'MS1-6 bare out ignores the file out but keeps checkout' ((((($pkD4Txt.Contains('CHECKOUT-CONTENT')) -and ($pkD4Txt.Contains('## FILE checkout'))) -and (-not $pkD4Txt.Contains('OUTFILE-CONTENT'))) -and (-not $pkD4Txt.Contains('## FILE out'))) -and ($pkD4Txt.Contains('files: 3 included'))) ('digest4: ' + $pkD4Txt.Substring(0, [Math]::Min(200, $pkD4Txt.Length)))
+
+# --- MS1-4 (fix round): RO notes list with a legacy store must be zero-write ---
+$ro2Data = Join-Path $tmp 'ro2data'
+[void][System.IO.Directory]::CreateDirectory((Join-Path $ro2Data 'notes'))
+$ro2Legacy = Join-Path (Join-Path $ro2Data 'notes') ($r19hex + '.json')
+[System.IO.File]::WriteAllText($ro2Legacy, '{"v":1,"notes":{"mk":"MK-LEGACY"}}', $u8n)
+$ro2Ws = Join-Path (Join-Path $ro2Data 'notes') $r19hex
+$ro2In = Join-Path $tmp 'ro2-in.jsonl'
+$ro2Out = Join-Path $tmp 'ro2-out.jsonl'
+$ro2Err = Join-Path $tmp 'ro2-err.txt'
+$reqsRo2 = @()
+$reqsRo2 += '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'
+$reqsRo2 += (Req 2 'notes' @{ action = 'list' })
+[System.IO.File]::WriteAllLines($ro2In, $reqsRo2, $u8n)
+$oldRo2 = $env:ZOPS_READONLY
+$oldData2 = $env:ZOPS_DATA_DIR
+$env:ZOPS_READONLY = '1'
+$env:ZOPS_DATA_DIR = $ro2Data
+$cmdRo2 = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $ro2In + '" > "' + $ro2Out + '" 2> "' + $ro2Err + '"'
+$procRo2 = Start-Process cmd -ArgumentList $cmdRo2 -PassThru -WindowStyle Hidden
+if ($null -ne $oldRo2 -and $oldRo2 -ne '') { $env:ZOPS_READONLY = $oldRo2 } else { Remove-Item Env:\ZOPS_READONLY -ErrorAction SilentlyContinue }
+if ($null -ne $oldData2 -and $oldData2 -ne '') { $env:ZOPS_DATA_DIR = $oldData2 } else { Remove-Item Env:\ZOPS_DATA_DIR -ErrorAction SilentlyContinue }
+if (-not $procRo2.WaitForExit(60000)) { try { $procRo2.Kill() } catch {} }
+$ro2Text = ''
+for ($ro2Try = 0; $ro2Try -lt 10; $ro2Try++) {
+    try { $ro2Text = [System.IO.File]::ReadAllText($ro2Out, [System.Text.Encoding]::UTF8); break } catch { Start-Sleep -Milliseconds 500 }
+}
+$respRo2 = @{}
+foreach ($line in @(($ro2Text -replace "`r`n", "`n") -split "`n")) {
+    if ($line.Trim() -eq '') { continue }
+    try { $m = ConvertFrom-Json $line; $respRo2[[int]$m.id] = $m } catch {}
+}
+$tRo2 = $null
+if ($null -ne $respRo2[2]) { $tRo2 = [string]$respRo2[2].result.content[0].text }
+Assert 'MS1-4 ro notes list allowed with legacy store' ((((($respRo2.Count -ge 2)) -and ($respRo2[2].result.isError -eq $false))) -and ($tRo2 -match 'zops:notes')) ('responses: ' + $respRo2.Count)
+Assert 'MS1-4 ro notes list zero-write (no dir, no md, no rename)' ((((-not [System.IO.Directory]::Exists($ro2Ws)) -and [System.IO.File]::Exists($ro2Legacy)) -and (-not [System.IO.File]::Exists($ro2Legacy + '.bak-legacy-notes'))) -and (-not [System.IO.File]::Exists((Join-Path $ro2Ws 'mk.md')))) ('wsdir exists: ' + [System.IO.Directory]::Exists($ro2Ws) + ' legacy intact: ' + [System.IO.File]::Exists($ro2Legacy) + ' bak: ' + [System.IO.File]::Exists($ro2Legacy + '.bak-legacy-notes'))
+Assert 'MS1-4 ro notes list discloses unmigrated legacy' ($tRo2 -match 'legacy notes store present, not migrated') ([string]$tRo2)
+
+# --- P6 (milestone): docs-vs-server drift asserts (KEEP THESE LAST) ---
+$readmePath = Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md'
+$rl = @([System.IO.File]::ReadAllLines($readmePath))
+$inToolsSec = $false
+$rdNames = @()
+foreach ($l in $rl) {
+    if ($l -match '^##\s') { $inToolsSec = ($l -match '^##\s+The\s+17\s+tools'); continue }
+    if ($inToolsSec -and $l -match '^\|\s*`([a-z0-9]+)`\s*\|') { $rdNames += $Matches[1] }
+}
+$sortedRd = (@($rdNames | Sort-Object)) -join ','
+$sortedSrv = (@($names | Sort-Object)) -join ','
+Assert 'P6 README tools table == tools/list set' ((($rdNames.Count -eq 17) -and ($sortedRd -ceq $sortedSrv))) ('readme: ' + $sortedRd + ' | server: ' + $sortedSrv)
+$rdCount = 0
+foreach ($l in $rl) { if ($l -match '(\d+)\s+end-to-end assertions') { $rdCount = [int]$Matches[1]; break } }
+Assert 'P6 README assertion count matches suite' (($pass + $fail + 1) -eq $rdCount) ('readme says ' + $rdCount + '; this assert makes the executed total ' + ($pass + $fail + 1))
 
 Set-Location ([System.IO.Path]::GetTempPath())
 if ($fail -gt 0) {

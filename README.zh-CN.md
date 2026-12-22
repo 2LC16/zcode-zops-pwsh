@@ -49,11 +49,17 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `status` | 一次拿全：git 状态、文件总量、最大文件、大日志、磁盘 |
 | `doctor` | 环境体检：shell/python/git/node、磁盘、temp、编码提示 |
 | `notes` | 按工作区持久化便签——一条笔记一个 markdown 文件，list 只回名字（内容用 `get` 拉取）；上限 50 条、单条 8000 字符，set/delete 留 `.bak` 回滚 |
-| `replace` | 跨文件批量替换：默认 dry-run，`apply` + `expected_files` 才写；正则匹配不区分大小写 |
+| `replace` | 跨文件批量替换：默认 dry-run，`apply` + `expected_files` 才写；正则匹配不区分大小写；替换文本按字面写入（`$1`/`$&` 不展开） |
 | `json` | JSON 校验/速览/点路径取值；均匀数组输出 TOON 式无损表格 |
 | `port` | 端口 → PID → 进程名；可 kill（需 confirm） |
 | `http` | 本机可达的结构化 HTTP 探测（status/耗时/大小/body） |
 | `stats` | 用量账本：调用数、输出字符、估算 token（~chars/4），按工具/按天 |
+
+## 可选工具：`pack`（`ZOPS_PACK=1` 启用）
+
+| 工具 | 作用 |
+|---|---|
+| `pack` | 把仓库打包成**单个** digest 文件，供一次性喂给外部模型（repomix 生态位）：`.gitignore` 感知，跳过凭据形文件名/二进制/超大文件，`mode: full|structure`，带 token 估算。不要用于 agent 循环——循环内 grep/read 活树更省。 |
 
 ## 三承诺（run smart / 遮罩 / 所有过滤器）
 
@@ -73,6 +79,8 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 |---|---|
 | `ZOPS_DATA_DIR` | notes/stats 数据目录。默认 `%LOCALAPPDATA%\zops`。 |
 | `ZOPS_DISABLE_GIT` | 置 1 强制走无 git 回退路径（粗粒度 diff 等）。 |
+| `ZOPS_READONLY` | 置 1/true/yes/on：写文件类工具（edit、write、replace 的 apply:true、notes 的 set/delete/clear）一律以只读错误拒绝且零落盘；其余值/未设 = 完整模式。只读模式下 tools/list 会给这 4 个工具加标记。口径注：`run` 仍执行命令（危险命令门照常生效），`port` kill 仍终止进程。 |
+| `ZOPS_PACK` | server 启动前置 1/true/yes/on 才注册可选 `pack` 工具（此时 18 个工具）。默认关。 |
 
 ## 限制
 
@@ -91,7 +99,7 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionP
 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
 ```
 
-143 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返），文件重定向驱动真实 server 进程，确定性、无交互管道。`test_ps51.ps1` 是 PS 5.1 守门：真 5.1 解析器校验、PS7 专属语法黑名单扫描、以及用真 5.1 引擎跑全量套件（子 powershell 路径可用 `ZOPS_TEST_PSEXE` 覆盖）。
+174 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返 + 只读门禁 + 可选 pack + README/tools-list 防漂移断言），文件重定向驱动真实 server 进程，确定性、无交互管道。`test_ps51.ps1` 是 PS 5.1 守门：真 5.1 解析器校验、PS7 专属语法黑名单扫描、以及用真 5.1 引擎跑全量套件（子 powershell 路径可用 `ZOPS_TEST_PSEXE` 覆盖）。
 
 ## 致谢
 

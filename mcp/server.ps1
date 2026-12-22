@@ -7,7 +7,7 @@
 $ErrorActionPreference = 'Stop'
 
 $script:ServerName = 'zops'
-    $script:ServerVersion = '0.3.13'
+    $script:ServerVersion = '0.4.0'
 $script:DefaultProtocol = '2024-11-05'
 $script:MaxFileBytes = 50MB
 $script:MaxGrepFileBytes = 20MB
@@ -18,6 +18,18 @@ $script:MaxMatchChars = 500
 # The live MCP process is long-lived, so this spans turns; stdio probe spawns
 # start fresh and simply never trigger it.
 $script:dedupCache = @{}
+
+# P4: read-only mode gate. A truthy ZOPS_READONLY env var makes the file-writing
+# tools (edit, write, replace with apply:true, notes set/delete/clear) refuse with
+# a clear isError. Fail-safe: any other value (including garbage) leaves full mode.
+$script:ReadOnly = $false
+try {
+    $roRaw = [string]$env:ZOPS_READONLY
+    if ($roRaw -and (@('1', 'true', 'yes', 'on') -contains $roRaw.Trim().ToLowerInvariant())) { $script:ReadOnly = $true }
+} catch {}
+function Assert-Writable([string]$what) {
+    if ($script:ReadOnly) { throw "zops: read-only mode is ON (ZOPS_READONLY) - $what refused; clear ZOPS_READONLY to write" }
+}
 
 # ---------- UTF-8 stdio (bypasses console codepage entirely) ----------
 $script:StdIn = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
@@ -792,7 +804,13 @@ function Invoke-ToolRun($toolArgs) {
         } elseif ($shellName -like 'bash*') {
             $tmpScript = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("zops-" + [System.Guid]::NewGuid().ToString('N') + ".sh"))
             [System.IO.File]::WriteAllText($tmpScript, ($command -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
-            $argList = @('-c', ('"' + ($tmpScript -replace '\\', '/') + '"'))
+            # R25-C (round-26 rework): -c takes a COMMAND STRING. MSYS2 bash's
+            # argv is CRT-parsed, where single quotes are literal characters -
+            # the path must be double-quoted at the argv layer AND carry bash-
+            # level double quotes, i.e. the raw argument is "\"<path>\""
+            # (CRT yields one token "<path>"; bash strips the inner quotes).
+            $bashPath = ($tmpScript -replace '\\', '/') -replace "'", "'\''"
+            $argList = @('-c', ('"\"' + $bashPath + '\""'))
         } else {
             throw "unknown shell: $shellName"
         }
@@ -1047,6 +1065,7 @@ function Get-TopLevelEntries([string]$root, [string[]]$skipNames) {
 
 # ---------- tool: edit ----------
 function Invoke-ToolEdit($toolArgs) {
+    Assert-Writable 'edit'
     $path = Expand-ToolPath (Get-ArgString $toolArgs 'path')
     if (-not [System.IO.File]::Exists($path)) { throw "file not found: $path" }
     $fi = New-Object System.IO.FileInfo($path)
@@ -1073,11 +1092,24 @@ function Invoke-ToolEdit($toolArgs) {
         }
     }
     $text = $enc.GetString($bytes, $skip, $bytes.Length - $skip)
+    # R25-D: normalize line endings only when the WHOLE file uses one style.
+    # A mixed-EOL file is edited against its raw text instead, so unrelated
+    # lines keep their exact EOL bytes (no whole-file CRLF rewrite noise).
+    $hasCrlf = $text.Contains("`r`n")
+    $hasLfOnly = (($text -replace "`r`n", '')).Contains("`n")
     $eol = $null
-    if ($text.Contains("`r`n")) { $eol = "`r`n" } elseif ($text.Contains("`n")) { $eol = "`n" }
-    $norm = $text -replace "`r`n", "`n"
-    $findN = $find -replace "`r`n", "`n"
-    $repN = $replace -replace "`r`n", "`n"
+    if ($hasCrlf -and -not $hasLfOnly) { $eol = "`r`n" } elseif ($hasLfOnly -and -not $hasCrlf) { $eol = "`n" }
+    $uniformEol = -not ($hasCrlf -and $hasLfOnly)   # mixed only when BOTH styles appear
+    if ($uniformEol) {
+        $norm = $text -replace "`r`n", "`n"
+        $findN = $find -replace "`r`n", "`n"
+        $repN = $replace -replace "`r`n", "`n"
+    } else {
+        # mixed EOL: literal raw matching, untouched lines stay byte-exact
+        $norm = $text
+        $findN = $find
+        $repN = $replace
+    }
 
     $count = 0; $firstPos = -1; $idx = 0
     while ($true) {
@@ -1100,7 +1132,7 @@ function Invoke-ToolEdit($toolArgs) {
         $newPos = $newNorm.IndexOf($repN, [System.StringComparison]::Ordinal)
         if ($newPos -lt 0) { $newPos = [Math]::Max(0, $firstPos) }
     }
-    if ($eol) { $out = $newNorm -replace "`n", $eol } else { $out = $newNorm }
+    if ($uniformEol -and $eol) { $out = $newNorm -replace "`n", $eol } else { $out = $newNorm }
     $newBytes = $enc.GetBytes($out)
     if ($skip -gt 0) {
         $all = New-Object byte[] ($skip + $newBytes.Length)
@@ -1215,6 +1247,33 @@ function Get-OutlinePatterns([string]$ext) {
     }
 }
 
+# P5: .ps1 outline via the in-box PowerShell parser (System.Management.Automation.
+# Language.Parser, built into PS 5.1 - zero new dependencies). Collects the start
+# lines of function definitions, class/enum types and param blocks - strictly more
+# than the old regex, which only saw 'function'. Returns an int array of 1-based
+# line numbers, or $null when the file has parse errors / the parser is unhappy;
+# the caller then falls back to the regex scan and says so in the header.
+function Get-Ps1AstDefLines([string]$path) {
+    try {
+        $toks = $null
+        $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$toks, [ref]$errs)
+        if ($null -eq $ast) { return $null }
+        if ($null -ne $errs -and $errs.Count -gt 0) { return $null }
+        $nums = @()
+        foreach ($n in $ast.FindAll({ param($node)
+            ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) -or
+            ($node -is [System.Management.Automation.Language.TypeDefinitionAst]) -or
+            ($node -is [System.Management.Automation.Language.ParamBlockAst])
+        }, $true)) {
+            $ln = 0
+            try { $ln = [int]$n.Extent.StartLineNumber } catch { $ln = 0 }
+            if ($ln -gt 0) { $nums += $ln }
+        }
+        return @($nums | Select-Object -Unique | Sort-Object)
+    } catch { return $null }
+}
+
 function Invoke-ToolOutline($toolArgs) {
     $path = Expand-ToolPath (Get-ArgString $toolArgs 'path')
     $maxEntries = Get-ArgInt $toolArgs 'max_entries' 300
@@ -1230,8 +1289,37 @@ function Invoke-ToolOutline($toolArgs) {
         $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
         $pats = Get-OutlinePatterns $ext
         if ($null -eq $pats) { throw "no outline patterns for '$ext'; use grep instead" }
-        $lines = Split-TextLines (Read-FileTextSmart $path)
+        $rawText = Read-FileTextSmart $path
+        $lines = Split-TextLines $rawText
         [void]$sb.Append("[zops:outline] $path | $($lines.Count) lines`n")
+        if ($ext -eq '.ps1') {
+            $astLines = Get-Ps1AstDefLines $path
+            if ($null -ne $astLines) {
+                # MS1-5: the parser counts lone CR as a line break while Split-TextLines
+                # splits on LF only, so CR/mixed files made AST numbers index the wrong
+                # (or missing) lines. Rebuild the display array with parser semantics.
+                $astDisp = @($rawText -split "\r\n|\r|\n")
+                if ($astDisp.Count -gt 0 -and $astDisp[$astDisp.Count - 1] -eq '') {
+                    $astDisp = @($astDisp | Select-Object -First ($astDisp.Count - 1))
+                }
+                foreach ($ln in $astLines) {
+                    if ($shownEntries -ge $maxEntries) { break }
+                    if ($ln -lt 1 -or $ln -gt $astDisp.Count) { continue }
+                    $t = ([string]$astDisp[$ln - 1]).Trim()
+                    if ($t.Length -gt 120) { $t = $t.Substring(0, 120) + ' ...' }
+                    $chunk = "$($ln): $t"
+                    if ($used + $chunk.Length + 1 -gt $maxChars) { break }
+                    [void]$sb.Append($chunk + "`n")
+                    $used += $chunk.Length + 1
+                    $shownEntries++
+                }
+                if ($shownEntries -eq 0) { [void]$sb.Append("(no definitions matched)`n") }
+                return $sb.ToString().TrimEnd()
+            }
+            # P5 honest fallback: the AST could not parse this script, the regex
+            # pass below only knows 'function' lines
+            [void]$sb.Append("(ast-failed: regex fallback)`n")
+        }
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($shownEntries -ge $maxEntries) { break }
             $l = $lines[$i]
@@ -1264,7 +1352,8 @@ function Invoke-ToolOutline($toolArgs) {
         foreach ($e in $subs) {
             if ($shownEntries -ge $maxEntries) { break }
             if ($e.PSIsContainer) {
-                if ($skip -notcontains $e.Name.ToLowerInvariant()) { $stack.Push($e.FullName) }
+                # R25-A: skip reparse points (R14-7 parity), same as status/glob
+                if (($skip -notcontains $e.Name.ToLowerInvariant()) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0)) { $stack.Push($e.FullName) }
                 continue
             }
             $ext = [System.IO.Path]::GetExtension($e.Name).ToLowerInvariant()
@@ -1366,7 +1455,9 @@ function Invoke-ToolStatus($toolArgs) {
         foreach ($e in $subs) {
             if ($scanned -ge 8000) { break }
             if ($e.PSIsContainer) {
-                if ($skip -notcontains $e.Name.ToLowerInvariant()) { $stack.Push($e.FullName) }
+                # R25-A: skip reparse points (R14-7 parity) - junctions would
+                # multiply every file under them and inflate files/MB/top5
+                if (($skip -notcontains $e.Name.ToLowerInvariant()) -and (([int]$e.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0)) { $stack.Push($e.FullName) }
                 continue
             }
             $scanned++; $totalFiles++; $totalBytes += $e.Length
@@ -1556,7 +1647,8 @@ function Get-NotesHash {
 
 function Get-NotesDir {
     $ws = Join-Path (Join-Path (Get-ZopsDataDir) 'notes') (Get-NotesHash)
-    if (-not [System.IO.Directory]::Exists($ws)) { [void][System.IO.Directory]::CreateDirectory($ws) }
+    # MS1-4: read-only mode must not create the workspace dir either
+    if (-not $script:ReadOnly -and -not [System.IO.Directory]::Exists($ws)) { [void][System.IO.Directory]::CreateDirectory($ws) }
     return $ws
 }
 
@@ -1582,6 +1674,11 @@ function Invoke-ToolNotes($toolArgs) {
     $migrated = ''
     $legacy = Get-NotesLegacyFile
     if ([System.IO.File]::Exists($legacy)) {
+        if ($script:ReadOnly) {
+            # MS1-4: migration writes .md files and renames the legacy store - under
+            # ZOPS_READONLY disclose it read-only instead (zero-write promise)
+            $migrated = 'read-only mode: legacy notes store present, not migrated'
+        } else {
         $doc = $null
         try { $doc = ConvertFrom-Json (Read-FileTextSmart $legacy) } catch { $doc = $null }
         if ($null -ne $doc -and $null -ne $doc.notes) {
@@ -1594,9 +1691,11 @@ function Invoke-ToolNotes($toolArgs) {
             $migrated = 'migrated ' + $n + ' notes from legacy store'
         }
         try { Move-Item -LiteralPath $legacy ($legacy + '.bak-legacy-notes') -Force } catch {}
+        }
     }
 
     $isWriter = ($action -in @('set', 'delete', 'clear'))
+    if ($isWriter) { Assert-Writable ('notes ' + $action) }
     # P2-3 (round7): writers serialize on an exclusive lock file. The .lock
     # file stays behind (0 bytes) on purpose - deleting it would re-open the
     # race between two waiters.
@@ -1679,6 +1778,7 @@ function Invoke-ToolNotes($toolArgs) {
 
 # ---------- tool: write ----------
 function Invoke-ToolWrite($toolArgs) {
+    Assert-Writable 'write'
     $path = Expand-ToolPath (Get-ArgString $toolArgs 'path')
     $content = Get-ArgString $toolArgs 'content'
     if ($content.Length -gt 200000) { throw "content too long ($($content.Length) chars, limit 200000)" }
@@ -1717,6 +1817,7 @@ function Invoke-ToolReplace($toolArgs) {
     $replacement = Get-ArgString $toolArgs 'replace'
     $include = Get-ArgString $toolArgs 'include'
     $apply = Get-ArgBool $toolArgs 'apply' $false
+    if ($apply) { Assert-Writable 'replace apply' }
     $expectedFiles = Get-ArgInt $toolArgs 'expected_files' 0
     try { $rx = New-Object System.Text.RegularExpressions.Regex($pattern, 'IgnoreCase') } catch { throw "invalid regex: $($_.Exception.Message)" }
 
@@ -1781,7 +1882,11 @@ function Invoke-ToolReplace($toolArgs) {
                     continue
                 }
                 $text = $d.Text; $enc = $d.Enc; $skip = $d.Skip
-                $newText = $rx.Replace($text, $replacement)
+                # R25-E: replacement text is LITERAL - escape $ as $$ so
+                # $1/$&/$0 reach the file verbatim instead of being expanded
+                # as .NET regex group references (edit already works literally)
+                $litReplacement = $replacement.Replace('$', '$$')
+                $newText = $rx.Replace($text, $litReplacement)
                 if ([string]::Compare($newText, $text, [StringComparison]::Ordinal) -eq 0) { continue }
                 $newBytes = $enc.GetBytes($newText)
                 if ($skip -gt 0) {
@@ -1981,6 +2086,9 @@ function Invoke-ToolHttp($toolArgs) {
         $req.Method = $method
         $req.Timeout = $timeoutSec * 1000
         $req.ReadWriteTimeout = $timeoutSec * 1000
+        # R25-B: never follow redirects - a 302 loop would cost N*timeout and
+        # block the single-threaded server; the 3xx + Location get reported
+        $req.AllowAutoRedirect = $false
         # R16-3: track ServerVersion instead of a stale hardcoded 0.3.
         $req.UserAgent = 'zops-http/' + $script:ServerVersion
         $headers = $toolArgs.PSObject.Properties['headers']
@@ -2008,8 +2116,30 @@ function Invoke-ToolHttp($toolArgs) {
         $code = [int]$resp.StatusCode
         $hs = @()
         foreach ($k in $resp.Headers.AllKeys) { $hs += ("$k=$($resp.Headers[$k])") }
+        # R25-B: cap the buffered body - the old CopyTo() buffered the FULL
+        # stream before max_chars applied, so a huge or lying response could
+        # balloon server memory. Declared-too-large bodies are not read at all.
+        $httpCap = 16MB
+        $declaredLen = [long]-1
+        try { $declaredLen = [long]$resp.ContentLength } catch { $declaredLen = [long]-1 }
+        $bodyCapped = $false
         $ms = New-Object System.IO.MemoryStream
-        $resp.GetResponseStream().CopyTo($ms)
+        if ($declaredLen -gt $httpCap) {
+            $bodyCapped = $true
+        } else {
+            $st = $resp.GetResponseStream()
+            $chunkBuf = New-Object byte[] 65536
+            while ($true) {
+                $n = $st.Read($chunkBuf, 0, $chunkBuf.Length)
+                if ($n -le 0) { break }
+                if ($ms.Length + $n -gt $httpCap) {
+                    [void]$ms.Write($chunkBuf, 0, [int]($httpCap - $ms.Length))
+                    $bodyCapped = $true
+                    break
+                }
+                [void]$ms.Write($chunkBuf, 0, $n)
+            }
+        }
         $bodyBytes = $ms.ToArray()
         $size = $bodyBytes.Length
         $bodyText = (Read-BytesTextSmart $bodyBytes).TrimEnd()
@@ -2017,6 +2147,12 @@ function Invoke-ToolHttp($toolArgs) {
         if ($bodyText.Length -gt $maxChars) { $bodyText = $bodyText.Substring(0, $maxChars) + " ...[truncated, full $size bytes]" }
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.Append("[zops:http] $method $url`nstatus: $code $($resp.StatusDescription) | ${elapsed}ms | $size bytes`n")
+        if ($code -ge 300 -and $code -lt 400) {
+            $loc = ''
+            try { $loc = [string]$resp.Headers['Location'] } catch {}
+            [void]$sb.Append("redirect: $loc (3xx not followed; request the Location manually)`n")
+        }
+        if ($bodyCapped) { [void]$sb.Append("[zops] body capped at $size bytes (declared Content-Length: $declaredLen)`n") }
         foreach ($h in @($hs | Select-Object -First 10)) {
             if ($h.Length -gt 200) { $h = $h.Substring(0, 200) + '...' }
             [void]$sb.Append('  ' + $h + "`n")
@@ -2136,7 +2272,7 @@ $script:Tools = @(
     },
     @{
         name        = 'edit'
-        description = 'Atomic find/replace edit with encoding preservation (UTF-8/BOM/UTF-16/GB18030). Throws without writing when 0 occurrences or when expected_count mismatches, so failed edits cost nothing. Returns applied count, byte/line delta and a short before/after preview. Replaces the read-whole-file-then-rewrite loop. Line endings are normalized to the dominant EOL style of the file (mixed-EOL files get rewritten consistently).'
+        description = 'Atomic find/replace edit with encoding preservation (UTF-8/BOM/UTF-16/GB18030). Throws without writing when 0 occurrences or when expected_count mismatches, so failed edits cost nothing. Returns applied count, byte/line delta and a short before/after preview. Replaces the read-whole-file-then-rewrite loop. Line endings are normalized to the file EOL style only when the whole file uses one style; mixed-EOL files are matched literally so untouched lines keep their exact bytes.'
         inputSchema = Build-InputSchema -Required @('path', 'find') -Props ([ordered]@{
                 'path'           = [ordered]@{ type = 'string'; description = 'File to edit (absolute, or relative to the session cwd).' }
                 'find'           = [ordered]@{ type = 'string'; description = 'Exact text to locate (copy it from read/grep output; multi-line ok). Max 20000 chars.' }
@@ -2208,7 +2344,7 @@ $script:Tools = @(
     },
     @{
         name        = 'replace'
-        description = 'Multi-file regex find/replace. DRY-RUN by default (per-file match counts + samples); apply:true writes, expected_files guards the blast radius. Regex matching is case-insensitive (fixed since 0.3.0, no flag to change it). Encoding-preserving like edit. Requires include glob when scanning a directory.'
+        description = 'Multi-file regex find/replace. DRY-RUN by default (per-file match counts + samples); apply:true writes, expected_files guards the blast radius. Regex matching is case-insensitive (fixed since 0.3.0, no flag to change it). The replacement text is LITERAL: $1/$&/$0 are written verbatim (no group expansion; all $ sequences are literal). Encoding-preserving like edit. Requires include glob when scanning a directory.'
         inputSchema = Build-InputSchema -Required @('path', 'pattern') -Props ([ordered]@{
                 'path'           = [ordered]@{ type = 'string'; description = 'File or directory to scan (directory requires include).' }
                 'pattern'        = [ordered]@{ type = 'string'; description = '.NET regular expression.' }
@@ -2257,15 +2393,187 @@ $script:Tools = @(
 )
 
 function Get-ToolsJson {
+    # P4: in read-only mode the write-capable tools carry an explicit mark so the
+    # refusal is visible on tools/list, not only per call.
+    $roMark = @('edit', 'write', 'replace', 'notes')
     $arr = @()
     foreach ($t in $script:Tools) {
+        $desc = [string]$t.description
+        if ($script:ReadOnly -and ($roMark -contains $t.name)) { $desc = '[READ-ONLY MODE: file writes refused here; run still executes commands (danger gate active), port kill still stops processes] ' + $desc }
         $arr += [ordered]@{
             name        = $t.name
-            description = $t.description
+            description = $desc
             inputSchema = $t.inputSchema
         }
     }
     return [ordered]@{ tools = $arr }
+}
+
+# ---------- tool: pack (P7, opt-in) ----------
+# Conditional by design: absent from tools/list unless ZOPS_PACK=1 is set in the
+# server environment before startup, so the default contract stays 17 tools.
+# Purpose (from the P7 backlog): ONE digest FILE of a repo for feeding an
+# EXTERNAL model (the repomix niche). Explicit anti-goal: never for agent loops
+# - grepping the live tree is cheaper there.
+function Get-PackIgnoredPatterns([string]$root) {
+    $gi = Join-Path $root '.gitignore'
+    $pats = @()
+    try {
+        foreach ($l in @([System.IO.File]::ReadAllLines($gi))) {
+            $t = $l.Trim()
+            # negation (!) rules are NOT supported (documented limitation)
+            if ($t -eq '' -or $t.StartsWith('#') -or $t.StartsWith('!')) { continue }
+            $pats += $t
+        }
+    } catch {}
+    return $pats
+}
+function Test-PackIgnored($pats, [string]$rel) {
+    # best-effort .gitignore matching: directory patterns hit any path segment,
+    # bare patterns hit the basename or a suffix of the relative path
+    $relN = $rel -replace '/', '\'
+    $leaf = Split-Path $relN -Leaf
+    foreach ($p in $pats) {
+        $q = $p
+        if ($q.StartsWith('/')) { $q = $q.Substring(1) }
+        $isDir = $q.EndsWith('/')
+        if ($isDir) { $q = $q.TrimEnd('/') }
+        $q = $q.TrimEnd('\')
+        if ($q -eq '') { continue }
+        # MS1-3: patterns keep '/' while relN is normalized to '\'; match the same form
+        $q = $q.Replace('/', '\')
+        if ($q.Contains('\')) {
+            $qs = $q.Replace('[', '[[]')
+            if ($relN -like $qs -or $relN -like ('*\' + $qs)) { return $true }
+            continue
+        }
+        $qs = $q.Replace('[', '[[]')
+        if ($isDir) {
+            foreach ($s in ($relN -split '\\')) { if ($s -like $qs) { return $true } }
+        } elseif ($q -match '[*?\[]') {
+            if ($leaf -like $qs) { return $true }
+        } else {
+            # MS1-6: a bare (wildcard-free) pattern must equal the basename - the old
+            # '*'+pattern suffix match silently dropped ordinary files ('out' hit 'checkout')
+            if ($leaf -eq $q) { return $true }
+        }
+    }
+    return $false
+}
+function Test-PackCredential([string]$rel) {
+    $n = ($rel -replace '/', '\').ToLowerInvariant()
+    $leaf = (Split-Path $n -Leaf)
+    if ($leaf -match '^(id_rsa|id_ed25519|id_dsa|id_ecdsa|credential|credentials|secret|secrets)$') { return $true }
+    if ($leaf -match '^\.env($|[.\-])') { return $true }
+    if ($leaf -match '\.(pem|key|p12|pfx|jks|keystore)$') { return $true }
+    if ($n -match '(^|[\\/])(\.aws|\.ssh)([\\/]|$)') { return $true }
+    return $false
+}
+function Invoke-ToolPack($toolArgs) {
+    if (-not $script:PackEnabled) { throw 'pack is disabled (opt in with the ZOPS_PACK=1 environment variable before the server starts)' }
+    Assert-Writable 'pack'
+    $root = Expand-ToolPath (Get-ArgString $toolArgs 'path')
+    if (-not [System.IO.Directory]::Exists($root)) { throw "directory not found: $root" }
+    $mode = (Get-ArgString $toolArgs 'mode').ToLowerInvariant()
+    if ($mode -eq '') { $mode = 'full' }
+    if ($mode -ne 'full' -and $mode -ne 'structure') { throw "unknown mode: $mode (full|structure)" }
+    $maxFiles = Get-ArgInt $toolArgs 'max_files' 400
+    if ($maxFiles -lt 1) { $maxFiles = 1 }
+    if ($maxFiles -gt 2000) { $maxFiles = 2000 }
+    $maxBytes = (Get-ArgInt $toolArgs 'max_kb' 256) * 1024
+    if ($maxBytes -lt 4096) { $maxBytes = 4096 }
+    if ($maxBytes -gt 4194304) { $maxBytes = 4194304 }
+    $budget = Get-ArgInt $toolArgs 'max_chars' 200000
+    if ($budget -lt 1000) { $budget = 1000 }
+    if ($budget -gt 2000000) { $budget = 2000000 }
+    $igPats = @()
+    if (-not (Get-ArgBool $toolArgs 'include_ignored' $false)) { $igPats = Get-PackIgnoredPatterns $root }
+    # MS1-1: branch on the RAW arg first - Expand-ToolPath('') returns the cwd,
+    # so testing the expanded value for '' made the default naming unreachable.
+    # MS1-2: normalize the expanded path (GetFullPath collapses '/' and '.') so
+    # the exists-check below and the self-exclusion in the file loop use one
+    # canonical form and a slash-style out cannot embed the digest in itself.
+    $outRaw = Get-ArgString $toolArgs 'out'
+    if ($outRaw -eq '') {
+        $out = Join-Path $root ((Split-Path $root -Leaf) + '.zops-pack.md')
+    } else {
+        $out = Expand-ToolPath $outRaw
+    }
+    try { $out = [System.IO.Path]::GetFullPath($out) } catch {}
+    if ([System.IO.File]::Exists($out) -and -not (Get-ArgBool $toolArgs 'overwrite' $false)) { throw "digest file exists: $out (overwrite:true to replace)" }
+    $skipDirs = @('node_modules', '.git', 'dist', 'target', '__pycache__', '.venv', 'venv', '.zcode')
+    $all = @()
+    try { $all = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 20000) } catch {}
+    $cand = @()
+    foreach ($f in $all) {
+        $relN = ''
+        try {
+            $relN = $f.FullName.Substring($root.Length)
+            if ($relN.StartsWith('\') -or $relN.StartsWith('/')) { $relN = $relN.Substring(1) }
+        } catch { continue }
+        $relN = $relN -replace '/', '\'
+        $stop = $false
+        foreach ($s in ($relN -split '\\')) { if ($skipDirs -contains $s.ToLowerInvariant()) { $stop = $true; break } }
+        if ($stop) { continue }
+        if (([int]$f.Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $cand += ,@($relN, $f)
+    }
+    $cand = @($cand | Sort-Object { $_[0] })
+    $inc = 0; $skG = 0; $skC = 0; $skB = 0; $skO = 0; $skF = 0; $trunc = 0
+    $used = 0; $bodyChars = 0
+    $body = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $cand) {
+        $relN = [string]$c[0]; $f = $c[1]
+        if ($f.FullName -eq $out) { continue }
+        if ($igPats.Count -gt 0 -and (Test-PackIgnored $igPats $relN)) { $skG++; continue }
+        if (Test-PackCredential $relN) { $skC++; continue }
+        if ($inc -ge $maxFiles) { $skF++; continue }
+        if ($f.Length -gt $maxBytes) { $skO++; continue }
+        if (Test-BinaryFile $f.FullName) { $skB++; continue }
+        $inc++
+        $line = '## FILE ' + $relN + ' (' + $f.Length + 'b)'
+        $body.Add($line); $bodyChars += $line.Length + 1
+        if ($mode -eq 'structure') { continue }
+        $text = $null
+        try { $text = (Read-FileTextSmart $f.FullName) -replace "`r`n", "`n" } catch { $text = $null }
+        if ($null -eq $text) { $body.Add('(read failed - content omitted)'); $bodyChars += 30; continue }
+        if ($used + $text.Length -gt $budget) {
+            $room = $budget - $used
+            if ($room -lt 200) { $body.Add('(content budget reached - omitted)'); $bodyChars += 40; $trunc++; continue }
+            $text = $text.Substring(0, $room)
+            $trunc++
+        }
+        $used += $text.Length + 1
+        $body.Add($text); $bodyChars += $text.Length + 1
+    }
+    $head = '# zops pack digest' + "`n" + 'source: ' + $root + "`n" + 'mode: ' + $mode + "`n"
+    $head += 'files: ' + $inc + ' included | skipped: ' + $skG + ' gitignored, ' + $skC + ' credential-shaped, ' + $skB + ' binary, ' + $skO + ' oversized, ' + $skF + ' over file cap | content-truncated: ' + $trunc + "`n"
+    $est = [int](($head.Length + $bodyChars + 80) / 4)
+    $head += 'estimated tokens: ~' + $est + ' (chars/4)' + "`n---`n"
+    $final = $head + (($body | ForEach-Object { [string]$_ }) -join "`n")
+    try { [System.IO.File]::WriteAllText($out, $final, (New-Object System.Text.UTF8Encoding($false))) } catch { throw "pack: cannot write digest: $($_.Exception.Message)" }
+    return ('[zops:pack] ' + $out + ' | ' + $inc + ' file(s), ~' + $est + ' tokens | mode=' + $mode + ' | skipped g=' + $skG + ' cred=' + $skC + ' bin=' + $skB + ' size=' + $skO + ' cap=' + $skF + ' trunc=' + $trunc + "`n" + 'purpose: one-shot context for an EXTERNAL model; inside an agent loop prefer grep/read on the live tree')
+}
+$script:PackEnabled = $false
+try {
+    $pkRaw = [string]$env:ZOPS_PACK
+    if ($pkRaw -and (@('1', 'true', 'yes', 'on') -contains $pkRaw.Trim().ToLowerInvariant())) { $script:PackEnabled = $true }
+} catch {}
+if ($script:PackEnabled) {
+    $script:Tools += @{
+        name        = 'pack'
+        description = 'OPT-IN tool (present only because ZOPS_PACK=1 was set at server start). Packs a repository into ONE digest file for feeding the whole repo to an EXTERNAL model (the repomix niche). Do NOT use it inside an agent loop - grep/read the live tree instead (cheaper). .gitignore-aware (best-effort: no negation rules), skips credential-shaped names (.env, id_rsa, *.pem, .aws/.ssh, credentials), binary files and oversized files. mode=full embeds contents under a total char budget; mode=structure lists paths+sizes only. Writes UTF-8 (no BOM); reports token estimates (~chars/4). Existing digest needs overwrite:true.'
+        inputSchema = Build-InputSchema -Required @('path') -Props ([ordered]@{
+                'path'            = [ordered]@{ type = 'string'; description = 'Repository root to pack.' }
+                'out'             = [ordered]@{ type = 'string'; description = 'Digest file path. Default: <root>\<leaf>.zops-pack.md' }
+                'mode'            = [ordered]@{ type = 'string'; description = 'full (default, embeds contents) | structure (paths + sizes only).' }
+                'max_files'       = [ordered]@{ type = 'number'; description = 'Included-file cap, 1-2000. Default 400.' }
+                'max_kb'          = [ordered]@{ type = 'number'; description = 'Per-file size cap in KB, 4-4096. Default 256.' }
+                'max_chars'       = [ordered]@{ type = 'number'; description = 'Total embedded-text budget, 1000-2000000. Default 200000.' }
+                'overwrite'       = [ordered]@{ type = 'boolean'; description = 'Allow replacing an existing digest file. Default false.' }
+                'include_ignored' = [ordered]@{ type = 'boolean'; description = 'Ignore .gitignore rules. Default false.' }
+            })
+    }
 }
 
 # ---------- dispatch ----------
@@ -2300,6 +2608,7 @@ function Invoke-ToolCall([string]$toolName, $toolArgs) {
         'port' { return (Invoke-ToolPort $toolArgs) }
         'http' { return (Invoke-ToolHttp $toolArgs) }
         'stats' { return (Invoke-ToolStats $toolArgs) }
+        'pack' { return (Invoke-ToolPack $toolArgs) }
         default { throw "unknown tool: $toolName" }
     }
 }

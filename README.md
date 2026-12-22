@@ -53,11 +53,17 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `status` | One-call workspace snapshot: git, file totals, largest files, big logs, disk |
 | `doctor` | Environment health: shells, python/git/node, disk, temp, encoding notes |
 | `notes` | Per-workspace scratchpad — one markdown file per note, names-only list (pull content with `get`); 50 notes max, 8000 chars each, rolling `.bak` on set/delete |
-| `replace` | Multi-file regex replace: dry-run by default, `apply` + `expected_files` writes; regex matching is case-insensitive |
+| `replace` | Multi-file regex replace: dry-run by default, `apply` + `expected_files` writes; regex matching is case-insensitive; replacement text is literal (`$1`/`$&` are written verbatim, no group expansion) |
 | `json` | JSON validate/inspect: structure summary, dot-path query, TOON-style lossless tables for uniform arrays |
 | `port` | Port → PID → process name; optional kill with confirm |
 | `http` | Local-capable structured HTTP probe (status/duration/size/body) |
 | `stats` | The ledger: calls, output chars, estimated tokens (~chars/4), per tool/day |
+
+## Optional tool: `pack` (opt-in via `ZOPS_PACK=1`)
+
+| Tool | What it does |
+|---|---|
+| `pack` | Pack a repo into ONE digest file for feeding an **external** model (the repomix niche): `.gitignore`-aware, skips credential-shaped names/binary/oversized files, `mode: full|structure`, token estimates. Never for agent loops - grep/read the live tree instead. |
 
 ## The rtk-style promises (for `run smart`, masking, and every filter)
 
@@ -77,6 +83,8 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 |---|---|
 | `ZOPS_DATA_DIR` | Where `notes`/`stats` store data. Default: `%LOCALAPPDATA%\zops`. |
 | `ZOPS_DISABLE_GIT` | Set to force git-off fallback paths (coarse diff, no git in status/doctor). |
+| `ZOPS_READONLY` | Set to 1/true/yes/on: the file-writing tools (edit, write, replace with apply:true, notes set/delete/clear) refuse with a read-only error and write nothing. Anything else (or unset) = full mode. tools/list marks the four tools while active. Scope note: `run` still executes commands (the dangerous-command gate stays in force) and `port` kill still stops processes. |
+| `ZOPS_PACK` | Set to 1/true/yes/on at server start to register the optional `pack` tool (18 tools instead of 17). Default off. |
 
 ## Notes and limits
 
@@ -96,7 +104,7 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionP
 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
 ```
 
-143 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes. `test_ps51.ps1` is the PS 5.1 gate: real-5.1 parser check, PS7-only syntax blacklist scan, and a full suite run under the real 5.1 engine (override the child powershell path with `ZOPS_TEST_PSEXE`).
+174 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips + read-only gate + opt-in pack + README/tools-list drift guards). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes. `test_ps51.ps1` is the PS 5.1 gate: real-5.1 parser check, PS7-only syntax blacklist scan, and a full suite run under the real 5.1 engine (override the child powershell path with `ZOPS_TEST_PSEXE`).
 
 ## Credits
 

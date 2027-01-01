@@ -28,12 +28,12 @@ description: Windows 环境下省 token 的文件、Shell 与代码编辑操作�
 
 省 token 顺序：**status/outline 定位 → grep 找点 → read 精读 → edit/write 修改 → diff 核验**；长输出命令加 `smart:true`。
 
-## 本机环境事实（2026-12-22 实测）
+## 本机环境事实（2026-12-25 M0 迁移后）
 
 - ZCode 的 Bash 工具在 Windows 上走 **cmd.exe**：支持 `&&`，没有 `ls/grep/head/rm`；等价物 `dir /b`、`findstr`、`del /s /q`。**cmd 里 `;` 不是分隔符，会原样进参数**——连接命令用 `&`。
-- Shell 可用性（zops doctor/run 自动探测）：`cmd` ✓、`powershell` 5.1 ✓、`bash` 5.3 ✓（PortableGit，经 `%LOCALAPPDATA%\Programs\Git` 目录联接）、`pwsh` ✓ 已装（PowerShell 7，可选）。
-- **PATH 上的 `powershell` 可能被 PowerShell 7 占名**：本机 PATH 首位 `powershell` 指向 D:\DSH Work\pwsh7 的 7.7.0，且被本机安全策略限制写操作/弹同意框。真 Windows PowerShell 5.1 固定在 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`。zops 的 `plugin.json` 以该 5.1 绝对路径启动服务器；`run` 的 `shell=powershell` 解析也优先 System32 5.1（label 带版本），`pwsh` 才是 PowerShell 7。
-- **PS 5.1 解析无 BOM 的 .ps1 按 ANSI/GBK**：写含中文的 .ps1 必须存成 UTF-8 with BOM，或整文件纯 ASCII（非 ASCII 用 `[char]0xXXXX` 码点构造）。zops `write` 对 `.ps1`/`.psm1` 未显式指定 encoding 时自动默认 utf8-bom。
+- Shell 可用性（zops doctor/run 自动探测）：`cmd` ✓、`pwsh` ✓（PowerShell 7，本机 PATH 上 D:\DSH Work\pwsh7 的 7.7.0）、`powershell` ✓（走 PATH 上的 powershell.exe，本机为 pwsh7 别名）、`bash` 5.3 ✓（PortableGit，经 `%LOCALAPPDATA%\Programs\Git` 目录联接）。
+- **已放弃 PowerShell 5.1，统一 pwsh7 单套件**：zops 的 `plugin.json` 以 `pwsh` 启动 MCP 服务器；唯一测试套件 `tests/test_stdio.ps1` 用 `pwsh` 跑（175 断言），`_tools/run-suite.cmd` 为入口。旧 PS 5.1 套件已归档到 `archive/ps51/`，不再运行。`run` 的 `shell=powershell` 解析 PATH 上的 `powershell.exe`（本机为 pwsh7 别名），需明确 PowerShell 7 时用 `shell=pwsh`。
+- **写含中文的 .ps1**：存成 UTF-8 with BOM，或整文件纯 ASCII（非 ASCII 用 `[char]0xXXXX` 码点构造）。zops `write` 对 `.ps1`/`.psm1` 未显式指定 encoding 时自动默认 utf8-bom。
 - 中文文本常见三种编码：UTF-8（带/不带 BOM）、UTF-16、GBK。zops read/edit/grep 自动识别，cmd 的 `type` 不识别 UTF-8。
 - **ZCode 宿主对单次 MCP 调用约 30 秒上限**：`run` 的 `timeout_sec` 传大也没用，长任务（构建/下载）用会话的后台 shell 跑。
 
@@ -44,7 +44,7 @@ description: Windows 环境下省 token 的文件、Shell 与代码编辑操作�
 - 双引号包裹参数；转义只有 `^`；`%VAR%` 会先展开；管道、重定向可用
 - 没有单引号：内容含双引号用 `\"` 或改用 PowerShell
 
-**PowerShell 5.1（run 的 shell=powershell）**
+**PowerShell 7（run 的 shell=pwsh / shell=powershell）**
 
 - 单引号 = 字面量（推荐默认），双引号会插值 `$var`
 - **不支持 `&&` / `||`**，用 `;` 或 `if ($?) { ... }`
@@ -55,5 +55,5 @@ description: Windows 环境下省 token 的文件、Shell 与代码编辑操作�
 ## 已知坑
 
 - `bash` 裸命令在 PATH 上仍指向 System32 的 WSL 桩（本机未装 WSL）——用 zops `run shell=bash` 或完整路径 `D:\PortableGit\bin\bash.exe`
-- PS 5.1 `ConvertTo-Json` 会把单元素数组塌缩成对象——需要精确 JSON 时用 zops 工具而非临时 PS 脚本
+- `ConvertTo-Json` 在旧版 PowerShell 会把单元素数组塌缩成对象——需要精确 JSON 时用 zops 工具而非临时 PS 脚本
 - cmd 里中文输出是 GBK；需要 UTF-8 输出时 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`

@@ -1,16 +1,14 @@
 # zops stdio end-to-end tests.
 # Design: build ALL JSON-RPC requests into one file, feed them to mcp/server.ps1 via
 # stdin redirect, capture stdout/stderr to files, then assert on the response lines by id.
-# This avoids live-pipe deadlocks and PS 5.1 threading limits entirely.
-# Pure ASCII on purpose: PS 5.1 parses BOM-less .ps1 as ANSI/GBK. Non-ASCII text is
+# This avoids live-pipe deadlocks entirely.
+# Pure ASCII on purpose: keeps the suite portable across console code pages. Non-ASCII text is
 # built from Unicode code points and sent as \uXXXX JSON escapes.
-# Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
+# Run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 $ErrorActionPreference = 'Stop'
 $server = if ($env:ZOPS_TEST_SERVER) { $env:ZOPS_TEST_SERVER } else { Join-Path $PSScriptRoot '..\mcp\server.ps1' }
-# PS 5.1 hardening: child powershell used for stub / server / sleeper launches.
-# Default 'powershell'; override with ZOPS_TEST_PSEXE (the 5.1 gate sets it to
-# the real 5.1 exe, since PATH 'powershell' may be a policy-restricted pwsh7).
-$psExe = if ($env:ZOPS_TEST_PSEXE) { $env:ZOPS_TEST_PSEXE } else { 'powershell' }
+# Child pwsh used for stub / server / sleeper launches (PowerShell 7).
+$psExe = if ($env:ZOPS_TEST_PSEXE) { $env:ZOPS_TEST_PSEXE } else { 'pwsh' }
 $pass = 0; $fail = 0
 
 function JsonU([string]$s) {
@@ -301,7 +299,7 @@ for ($gi = 1; $gi -le 80; $gi++) {
 }
 [System.IO.File]::WriteAllText((Join-Path $r14dir 'newest.txt'), 'x', (New-Object System.Text.UTF8Encoding($false)))
 $reqs += (Req 105 'glob' @{ pattern = '*'; path = $r14dir; max_entries = 5 })
-# R14-3: decimal values (PS 5.1 parses 1.5 as System.Decimal) keep the TOON table
+# R14-3: decimal values (parsed as System.Decimal by Windows PowerShell) keep the TOON table
 $toon3File = Join-Path $tmp 'toon3.json'
 [System.IO.File]::WriteAllText($toon3File, '{"items":[{"name":"a","score":1.5},{"name":"b","score":3},{"name":"c","score":7.25}]}', (New-Object System.Text.UTF8Encoding($false)))
 $reqs += (Req 106 'json' @{ path = $toon3File; query = 'items' })
@@ -338,30 +336,33 @@ $stubBody = @'
 param([int]$Port, [string]$OutFile)
 $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
 try { $l.Start(); [System.IO.File]::WriteAllText($OutFile, 'listening') } catch { [System.IO.File]::WriteAllText($OutFile, 'bind-failed'); exit 1 }
-$client = $null
-$stream = $null
+# pwsh7's HttpWebRequest opens a fresh connection for the second call after a
+# failed request to another host, so accept either a reused or a new connection.
+$clients = New-Object System.Collections.ArrayList
 $served = 0
 $deadline = [DateTime]::UtcNow.AddSeconds(90)
+$crlf2 = [string][char]13 + [string][char]10
+$rb = [System.Text.Encoding]::ASCII.GetBytes('HTTP/1.1 200 OK' + $crlf2 + 'Content-Length: 2' + $crlf2 + 'Connection: keep-alive' + $crlf2 + $crlf2 + 'ok')
+$buf = New-Object byte[] 8192
 while ($served -lt 2 -and [DateTime]::UtcNow -lt $deadline) {
-    if ($null -eq $client) {
-        if (-not $l.Pending()) { Start-Sleep -Milliseconds 50; continue }
-        $client = $l.AcceptTcpClient()
-        $client.NoDelay = $true
-        $stream = $client.GetStream()
+    if ($l.Pending()) {
+        $c = $l.AcceptTcpClient()
+        $c.NoDelay = $true
+        [void]$clients.Add(@{ s = $c.GetStream(); head = '' })
     }
-    $buf = New-Object byte[] 8192
-    $head = ''
-    $rsw = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $head.Contains([string][char]13 + [string][char]10 + [string][char]13 + [string][char]10) -and $rsw.Elapsed.TotalSeconds -lt 15) {
-        if ($stream.DataAvailable) { $n = $stream.Read($buf, 0, $buf.Length); if ($n -gt 0) { $head += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) } }
-        else { Start-Sleep -Milliseconds 20 }
+    $progress = $false
+    foreach ($cl in @($clients)) {
+        if (-not $cl.s.DataAvailable) { continue }
+        $n = $cl.s.Read($buf, 0, $buf.Length)
+        if ($n -gt 0) { $cl.head += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n); $progress = $true }
+        if ($cl.head.Contains($crlf2 + $crlf2)) {
+            $cl.s.Write($rb, 0, $rb.Length)
+            $cl.s.Flush()
+            $cl.head = ''
+            $served++
+        }
     }
-    $crlf2 = [string][char]13 + [string][char]10
-    $respText = 'HTTP/1.1 200 OK' + $crlf2 + 'Content-Length: 2' + $crlf2 + 'Connection: keep-alive' + $crlf2 + $crlf2 + 'ok'
-    $rb = [System.Text.Encoding]::ASCII.GetBytes($respText)
-    $stream.Write($rb, 0, $rb.Length)
-    $stream.Flush()
-    $served++
+    if (-not $progress) { Start-Sleep -Milliseconds 20 }
 }
 [System.IO.File]::WriteAllText($OutFile, 'served=' + $served)
 '@
@@ -410,14 +411,14 @@ $reqs += (Req 123 'notes' @{ action = 'set'; key = 'alpha'; value = 'SECOND-ALPH
 $reqs += (Req 124 'notes' @{ action = 'set'; key = 'a/b'; value = 'x' })
 $reqs += (Req 125 'notes' @{ action = 'set'; key = 'big'; value = $r19big })
 $reqs += (Req 126 'notes' @{ action = 'delete'; key = 'alpha' })
-# --- 0.3.13 regressions (round-21: drop brief -> 17 tools + PS5.1 hardening) ---
+# --- 0.3.13 regressions (round-21: drop brief -> 17 tools) ---
 # brief is gone: calling it must be an honest unknown-tool error
 $reqs += (Req 127 'brief' @{})
-# write: .ps1 with non-ASCII content defaults to utf8-bom (PS 5.1-safe)
+# write: .ps1 with non-ASCII content defaults to utf8-bom
 $r21ps = Join-Path $tmp 'r21bom.ps1'
 $r21cn = [string][char]0x4E2D + [string][char]0x6587
 $reqs += (Req 128 'write' @{ path = $r21ps; content = ('# ' + $r21cn + ' Write-Output ok') })
-# status in a non-git dir must stay clean (PS51-F1: no fatal-as-branch leak)
+# status in a non-git dir must stay clean (no fatal-as-branch leak)
 $reqs += (Req 129 'status' @{ path = $tmp })
 # server cwd = $tmp from here on: notes hash is relative to the fixture tree
 Set-Location $tmp
@@ -435,7 +436,7 @@ $gitExe = $null
 $gcmd = Get-Command git.exe -ErrorAction SilentlyContinue
 if ($gcmd) { $gitExe = $gcmd.Source }
 if (-not $gitExe) {
-    foreach ($gcand in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'), 'C:\Program Files\Git\cmd\git.exe', 'C:\Program Files (x86)\Git\cmd\git.exe', 'D:\PortableGit\cmd\git.exe')) {
+    foreach ($gcand in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'), 'C:\Program Files\Git\cmd\git.exe', 'C:\Program Files (x86)\Git\cmd\git.exe', 'E:\Git\cmd\git.exe', 'D:\PortableGit\cmd\git.exe')) {
         if ([System.IO.File]::Exists($gcand)) { $gitExe = $gcand; break }
     }
 }
@@ -484,7 +485,7 @@ $bashExe = $null
 $bcmd = Get-Command bash.exe -ErrorAction SilentlyContinue
 if ($bcmd -and $bcmd.Source -notlike 'C:\Windows\*') { $bashExe = $bcmd.Source }
 if (-not $bashExe) {
-    foreach ($bc in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\bin\bash.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\Git\usr\bin\bash.exe'), 'C:\Program Files\Git\bin\bash.exe', 'D:\PortableGit\bin\bash.exe')) {
+    foreach ($bc in @((Join-Path $env:LOCALAPPDATA 'Programs\Git\bin\bash.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\Git\usr\bin\bash.exe'), 'C:\Program Files\Git\bin\bash.exe', 'E:\Git\bin\bash.exe', 'E:\Git\usr\bin\bash.exe', 'D:\PortableGit\bin\bash.exe')) {
         if ([System.IO.File]::Exists($bc)) { $bashExe = $bc; break }
     }
 }
@@ -577,7 +578,7 @@ function Assert([string]$name, [bool]$cond, [string]$detail) {
 }
 
 # --- assertions ---
- Assert 'initialize version 0.4.0' ($resp[1].result.serverInfo.version -eq '0.4.0') ([string]$resp[1].result.serverInfo.version)
+ Assert 'initialize version 0.4.1' ($resp[1].result.serverInfo.version -eq '0.4.1') ([string]$resp[1].result.serverInfo.version)
 $names = @($resp[2].result.tools | ForEach-Object { $_.name })
     Assert 'tools/list has 17 tools' ($names.Count -eq 17) ('got: ' + ($names -join ','))
     $need = @('read','grep','tree','glob','run','edit','diff','outline','status','doctor','notes','write','replace','json','port','http','stats')
@@ -610,6 +611,8 @@ Assert 'status has files+cheatsheet' (([string]$t10 -match 'files:') -and ([stri
 $t11 = Get-RespText 11
 Assert 'doctor shells cmd present' ([string]$t11 -match 'OK    shell cmd') ([string]$t11)
 Assert 'doctor finds git (junction or PATH)' ([string]$t11 -match 'git\.exe') ([string]$t11)
+$srvText = [System.IO.File]::ReadAllText($server)
+Assert 'server shell candidates include E:\Git' (($srvText.Contains("'E:\Git\bin\bash.exe'")) -and ($srvText.Contains("'E:\Git\cmd\git.exe'"))) 'E:\Git candidate missing'
 
 $t12 = Get-RespText 12
 Assert 'notes set' ($resp[12].result.isError -eq $false) ([string]$t12)
@@ -733,8 +736,13 @@ Assert 'P2-2 gate blocks gci -r | ri -fo' ($resp[74].result.isError -eq $true) (
 Assert 'P2-2 gate blocks erase /s /q' ($resp[75].result.isError -eq $true) (Get-RespText 75)
 $t76 = Get-RespText 76
 Assert 'P2-5 timeout kills process tree' ([string]$t76 -match 'tree killed') ([string]$t76)
-Start-Sleep -Milliseconds 800
-$orphan = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'r7sleeper' })
+$deadlineOrphan = [DateTime]::UtcNow.AddSeconds(3)
+$orphan = @()
+while ($true) {
+    $orphan = @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'r7sleeper' })
+    if ($orphan.Count -eq 0 -or [DateTime]::UtcNow -ge $deadlineOrphan) { break }
+    Start-Sleep -Milliseconds 100
+}
 Assert 'P2-5 no orphan grandchild left' ($orphan.Count -eq 0) ('survivors: ' + (($orphan | ForEach-Object { $_.ProcessId }) -join ','))
 $t77 = Get-RespText 77
 Assert 'P3-1 deep json renders fully' ([string]$t77 -match 'deepok') ([string]$t77)
@@ -865,14 +873,14 @@ $t126 = Get-RespText 126
 Assert 'F1 delete keeps .bak + audit line' (([string]$t126 -match 'deleted existing note') -and $bakOk) ([string]$t126)
 Assert 'F1 path-separator key -> isError' ($resp[124].result.isError -eq $true) (Get-RespText 124)
 Assert 'F1 8000-char value writable' ($resp[125].result.isError -eq $false) (Get-RespText 125)
-# --- 0.3.13 regressions (round-21: drop brief -> 17 tools + PS5.1 hardening) ---
+# --- 0.3.13 regressions (round-21: drop brief -> 17 tools) ---
 Assert 'brief removed: unknown tool -> isError' ($resp[127].result.isError -eq $true) (Get-RespText 127)
 Assert 'tools/list is 17 (no brief)' (($names.Count -eq 17) -and ($names -notcontains 'brief')) ('count: ' + $names.Count)
 $r21bom = if ([System.IO.File]::Exists($r21ps)) { [System.IO.File]::ReadAllBytes($r21ps) } else { @() }
 Assert 'write .ps1 non-ASCII -> UTF-8 BOM' (($r21bom.Length -ge 3) -and ($r21bom[0] -eq 0xEF) -and ($r21bom[1] -eq 0xBB) -and ($r21bom[2] -eq 0xBF)) ('len: ' + $r21bom.Length)
 $t129 = Get-RespText 129
-Assert 'PS51-F1 status non-git dir clean' ((([string]$t129 -match 'git: not a repository')) -and ([string]$t129 -notmatch 'fatal')) ([string]$t129)
-Assert 'doctor shell powershell line carries version' ([string](Get-RespText 11) -match 'OK\s+shell powershell -> powershell 5\.') ([string](Get-RespText 11))
+Assert 'status non-git dir clean' ((([string]$t129 -match 'git: not a repository')) -and ([string]$t129 -notmatch 'fatal')) ([string]$t129)
+Assert 'doctor shell pwsh line carries version' ([string](Get-RespText 11) -match 'OK\s+shell pwsh -> pwsh 7\.') ([string](Get-RespText 11))
 # R22-1 regressions (round-22)
 if ($r22ok) {
     $t130 = Get-RespText 130
@@ -1092,6 +1100,396 @@ Assert 'MS1-4 ro notes list allowed with legacy store' ((((($respRo2.Count -ge 2
 Assert 'MS1-4 ro notes list zero-write (no dir, no md, no rename)' ((((-not [System.IO.Directory]::Exists($ro2Ws)) -and [System.IO.File]::Exists($ro2Legacy)) -and (-not [System.IO.File]::Exists($ro2Legacy + '.bak-legacy-notes'))) -and (-not [System.IO.File]::Exists((Join-Path $ro2Ws 'mk.md')))) ('wsdir exists: ' + [System.IO.Directory]::Exists($ro2Ws) + ' legacy intact: ' + [System.IO.File]::Exists($ro2Legacy) + ' bak: ' + [System.IO.File]::Exists($ro2Legacy + '.bak-legacy-notes'))
 Assert 'MS1-4 ro notes list discloses unmigrated legacy' ($tRo2 -match 'legacy notes store present, not migrated') ([string]$tRo2)
 
+# --- M1-A (T1/T2/T3): deny list, output/input/JSON guards, tool_catalog ---
+function Run-M1AServer([string]$inPath, [string]$outPath, [string]$errPath, [hashtable]$envVars) {
+    $restore = @{}
+    foreach ($k in $envVars.Keys) {
+        $restore[$k] = Get-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue
+        if ($null -ne $envVars[$k] -and $envVars[$k] -ne '') { Set-Item -LiteralPath ('Env:' + $k) -Value $envVars[$k] }
+        else { Remove-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue }
+    }
+    $c = '/c chcp 65001 >nul & ' + $psExe + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '" < "' + $inPath + '" > "' + $outPath + '" 2> "' + $errPath + '"'
+    $proc = Start-Process cmd -ArgumentList $c -PassThru -WindowStyle Hidden
+    foreach ($k in $restore.Keys) {
+        if ($null -ne $restore[$k]) { Set-Item -LiteralPath ('Env:' + $k) -Value $restore[$k].Value }
+        else { Remove-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue }
+    }
+    if (-not $proc.WaitForExit(60000)) { try { $proc.Kill() } catch {} }
+    $linesOut = @()
+    for ($tr = 0; $tr -lt 10; $tr++) {
+        try { $linesOut = @([System.IO.File]::ReadAllLines($outPath, [System.Text.Encoding]::UTF8)); break } catch { Start-Sleep -Milliseconds 500 }
+    }
+    $r = @{}
+    $raw = @()
+    foreach ($ln in $linesOut) {
+        if ($ln.Trim() -eq '') { continue }
+        $raw += $ln
+        try { $m = ConvertFrom-Json $ln; $r[[int]$m.id] = $m } catch {}
+    }
+    return @{ responses = $r; raw = $raw }
+}
+
+# T1: ZOPS_DENY_TOOLS hides tools from tools/list and refuses tools/call
+$m1aDenyIn = Join-Path $tmp 'm1a-deny-in.jsonl'
+$m1aDenyOut = Join-Path $tmp 'm1a-deny-out.jsonl'
+$m1aDenyErr = Join-Path $tmp 'm1a-deny-err.txt'
+$m1aDenyReq = @(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    (Req 2 'run' @{ command = 'echo should-not-run' }),
+    (Req 3 'read' @{ path = $pyFile })
+)
+[System.IO.File]::WriteAllLines($m1aDenyIn, $m1aDenyReq, $u8n)
+$rDeny = Run-M1AServer $m1aDenyIn $m1aDenyOut $m1aDenyErr @{ ZOPS_DENY_TOOLS = 'run, port' }
+$dn = @($rDeny.responses[1].result.tools | ForEach-Object { $_.name })
+Assert 'M1A-T1 deny hides named tools from tools/list' ((($dn.Count -eq 15) -and ($dn -notcontains 'run') -and ($dn -notcontains 'port') -and ($dn -contains 'read'))) ('got: ' + ($dn -join ','))
+Assert 'M1A-T1 deny refuses tools/call with error' (($rDeny.responses[2].result.isError -eq $true) -and (([string]$rDeny.responses[2].result.content[0].text) -match 'ZOPS_DENY_TOOLS')) ([string]$rDeny.responses[2].result.content[0].text)
+Assert 'M1A-T1 deny keeps other tools callable' (($rDeny.responses[3].result.isError -eq $false)) ([string]$rDeny.responses[3].result.content[0].text)
+Assert 'M1A-T1 default tools/list stays 17' ($names.Count -eq 17) ('got: ' + $names.Count)
+
+# T2: ZOPS_MAX_OUTPUT / ZOPS_MAX_INPUT_LINE / ZOPS_MAX_JSON_DEPTH
+$m1aCapIn = Join-Path $tmp 'm1a-cap-in.jsonl'
+$m1aCapOut = Join-Path $tmp 'm1a-cap-out.jsonl'
+$m1aCapErr = Join-Path $tmp 'm1a-cap-err.txt'
+$m1aCapReq = @(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    ('{"jsonrpc":"2.0","id":2,"method":"ping","pad":"' + ('A' * 3000) + '"}')
+)
+[System.IO.File]::WriteAllLines($m1aCapIn, $m1aCapReq, $u8n)
+$rCap = Run-M1AServer $m1aCapIn $m1aCapOut $m1aCapErr @{ ZOPS_MAX_OUTPUT = '200' }
+$capTxt = [string]$rCap.responses[1].result.part
+Assert 'M1A-T2 output budget truncates and marks result' ((($rCap.responses[1].result.truncated -eq $true) -and ($rCap.responses[1].result.limit -eq 200) -and ($capTxt.Length -eq 200) -and ($rCap.responses[1].result.omitted_chars -gt 0))) ('truncated=' + $rCap.responses[1].result.truncated + ' len=' + $capTxt.Length)
+Assert 'M1A-T2 output budget applies to every response' (($rCap.raw.Count -eq 2) -and (@($rCap.raw | Where-Object { $_.Length -gt 310 }).Count -eq 0)) ('lines=' + (($rCap.raw | ForEach-Object { $_.Length }) -join ','))
+
+$m1aLineIn = Join-Path $tmp 'm1a-line-in.jsonl'
+$m1aLineOut = Join-Path $tmp 'm1a-line-out.jsonl'
+$m1aLineErr = Join-Path $tmp 'm1a-line-err.txt'
+$m1aLineReq = @(
+    ('{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + ('B' * 3000) + '"}'),
+    '{"jsonrpc":"2.0","id":2,"method":"ping"}',
+    '{"jsonrpc":"2.0","id":3,"method":"tools/list"}'
+)
+[System.IO.File]::WriteAllLines($m1aLineIn, $m1aLineReq, $u8n)
+$rLine = Run-M1AServer $m1aLineIn $m1aLineOut $m1aLineErr @{ ZOPS_MAX_INPUT_LINE = '500' }
+Assert 'M1A-T2 oversized input line gets structured error' (($rLine.raw[0] -match '"code":-32600') -and ($rLine.raw[0] -match 'input line too long')) ($rLine.raw[0])
+Assert 'M1A-T2 session survives oversized line' ((($rLine.responses[2].result) -ne $null) -and ($rLine.responses[3].result.tools.Count -eq 17)) ('keys=' + $rLine.responses.Count)
+
+$m1aDepthIn = Join-Path $tmp 'm1a-depth-in.jsonl'
+$m1aDepthOut = Join-Path $tmp 'm1a-depth-out.jsonl'
+$m1aDepthErr = Join-Path $tmp 'm1a-depth-err.txt'
+$deepReq = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"x":' + (('{"a":' * 60) + '1' + ('}' * 60)) + '}}}')
+$m1aDepthReq = @(
+    ($deepReq),
+    '{"jsonrpc":"2.0","id":2,"method":"ping"}',
+    '{"jsonrpc":"2.0","id":3,"method":"tools/list"}'
+)
+[System.IO.File]::WriteAllLines($m1aDepthIn, $m1aDepthReq, $u8n)
+$rDepth = Run-M1AServer $m1aDepthIn $m1aDepthOut $m1aDepthErr @{ ZOPS_MAX_JSON_DEPTH = '20' }
+Assert 'M1A-T2 deep JSON rejected with structured error' (($rDepth.raw[0] -match '"code":-32600') -and ($rDepth.raw[0] -match 'JSON nesting too deep')) ($rDepth.raw[0])
+Assert 'M1A-T2 session survives deep JSON' ((($rDepth.responses[2].result) -ne $null) -and ($rDepth.responses[3].result.tools.Count -eq 17)) ('keys=' + $rDepth.responses.Count)
+
+# T3: tool_catalog only with ZOPS_PACK=1 + ZOPS_TOOL_CATALOG=1
+Assert 'M1A-T3 catalog absent by default' (-not ($names -contains 'tool_catalog')) ('names=' + ($names -join ','))
+Assert 'M1A-T3 catalog absent with ZOPS_PACK=1 alone' (-not ($pkNames -contains 'tool_catalog')) ('pkNames=' + ($pkNames -join ','))
+$m1aCatIn = Join-Path $tmp 'm1a-cat-in.jsonl'
+$m1aCatOut = Join-Path $tmp 'm1a-cat-out.jsonl'
+$m1aCatErr = Join-Path $tmp 'm1a-cat-err.txt'
+$m1aCatReq = @(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    (Req 2 'tool_catalog' @{}),
+    (Req 3 'tool_catalog' @{ query = 'grep' })
+)
+[System.IO.File]::WriteAllLines($m1aCatIn, $m1aCatReq, $u8n)
+$rCat = Run-M1AServer $m1aCatIn $m1aCatOut $m1aCatErr @{ ZOPS_PACK = '1'; ZOPS_TOOL_CATALOG = '1' }
+$catNames = @($rCat.responses[1].result.tools | ForEach-Object { $_.name })
+$catAll = if ($null -ne $rCat.responses[2]) { [string]$rCat.responses[2].result.content[0].text } else { '' }
+$catGrep = if ($null -ne $rCat.responses[3]) { [string]$rCat.responses[3].result.content[0].text } else { '' }
+Assert 'M1A-T3 catalog registered when opted in' ((($catNames.Count -eq 19) -and ($catNames -contains 'tool_catalog'))) ('got: ' + $catNames.Count)
+Assert 'M1A-T3 catalog lists name and signature for all tools' ((($catAll -match 'read\(') -and ($catAll -match 'grep\(') -and ($catAll -match 'pack\(') -and (-not $catAll.Contains('tool_catalog(')))) ('head: ' + $catAll.Substring(0, [Math]::Min(160, $catAll.Length)))
+Assert 'M1A-T3 catalog keyword filter narrows results' ((($catGrep -match 'grep\(') -and ($catGrep -notmatch 'read\(') -and ($catGrep -match '1 tool\(s\)'))) ('got: ' + $catGrep.Substring(0, [Math]::Min(160, $catGrep.Length)))
+# M1-A fix: real parameter names in catalog signatures, not OrderedDictionary properties
+Assert 'M1A-T3 catalog signatures use real parameter names' ((($catAll -match '(?m)^read\(limit, line_numbers, max_chars, offset, path, tail\)') -and ($catAll -match '(?m)^grep\([^)]*\bpattern\b') -and ($catAll -notmatch 'IsReadOnly|SyncRoot|IsFixedSize|IsSynchronized'))) ('head: ' + $catAll.Substring(0, [Math]::Min(200, $catAll.Length)))
+$m1aCatReadOut = Join-Path $tmp 'm1a-cat-read-out.jsonl'
+$m1aCatReadErr = Join-Path $tmp 'm1a-cat-read-err.txt'
+$m1aCatReadReq = @(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    (Req 2 'tool_catalog' @{ query = 'read' })
+)
+[System.IO.File]::WriteAllLines($m1aCatIn, $m1aCatReadReq, $u8n)
+$rCatRead = Run-M1AServer $m1aCatIn $m1aCatReadOut $m1aCatReadErr @{ ZOPS_PACK = '1'; ZOPS_TOOL_CATALOG = '1' }
+$catRead = if ($null -ne $rCatRead.responses[2]) { [string]$rCatRead.responses[2].result.content[0].text } else { '' }
+Assert 'M1A-T3 catalog query=read narrows results' ((($catRead -match '\[zops:tool_catalog\] [1-6] tool\(s\)') -and ($catRead -notmatch 'IsReadOnly|SyncRoot'))) ('head: ' + $catRead.Substring(0, [Math]::Min(160, $catRead.Length)))
+# M1-A fix: depth limit vs malformed JSON error codes
+$m1aParseIn = Join-Path $tmp 'm1a-parse-in.jsonl'
+$m1aParseOut = Join-Path $tmp 'm1a-parse-out.jsonl'
+$m1aParseErr = Join-Path $tmp 'm1a-parse-err.txt'
+[System.IO.File]::WriteAllLines($m1aParseIn, @('{not json', ($deepReq), '{"jsonrpc":"2.0","id":2,"method":"ping"}'), $u8n)
+$rParse = Run-M1AServer $m1aParseIn $m1aParseOut $m1aParseErr @{ ZOPS_MAX_JSON_DEPTH = '20' }
+Assert 'M1A-T2 malformed JSON gets -32700 with depth guard on' ((($rParse.raw[0] -match '"code":-32700') -and ($rParse.raw[0] -match 'parse error')) -and ($rParse.raw[1] -match '"code":-32600') -and ($rParse.raw[1] -match 'JSON nesting too deep')) ('raw0=' + $rParse.raw[0] + ' raw1=' + $rParse.raw[1])
+Assert 'M1A-T2 session survives malformed and deep JSON' ((($rParse.responses[2].result) -ne $null)) ('keys=' + $rParse.responses.Count)
+
+# --- M1-B (T4): concurrent calls, cancellation, ordered non-interleaved output ---
+function Run-T4Live([string[]]$linesToWrite, [int]$expectCount, [int]$waitMs, [hashtable]$envVars) {
+    $restore = @{}
+    foreach ($k in $envVars.Keys) {
+        $restore[$k] = Get-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue
+        if ($null -ne $envVars[$k] -and $envVars[$k] -ne '') { Set-Item -LiteralPath ('Env:' + $k) -Value $envVars[$k] }
+        else { Remove-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $server + '"'
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    foreach ($k in $restore.Keys) {
+        if ($null -ne $restore[$k]) { Set-Item -LiteralPath ('Env:' + $k) -Value $restore[$k].Value }
+        else { Remove-Item -LiteralPath ('Env:' + $k) -ErrorAction SilentlyContinue }
+    }
+    foreach ($ln in $linesToWrite) { $proc.StandardInput.WriteLine($ln) }
+    $proc.StandardInput.Flush()
+    $rt = $proc.StandardOutput.ReadLineAsync()
+    $out = @()
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($waitMs)
+    while ([DateTime]::UtcNow -lt $deadline -and $out.Count -lt $expectCount) {
+        if ($rt.IsCompleted) {
+            $l = $rt.GetAwaiter().GetResult()
+            if ($null -eq $l) { break }
+            $out += $l
+            $rt = $proc.StandardOutput.ReadLineAsync()
+        } else { Start-Sleep -Milliseconds 20 }
+    }
+    try { $proc.Kill() } catch {}
+    $errText = ''
+    try { $errText = $proc.StandardError.ReadToEnd() } catch {}
+    return @{ lines = $out; stderr = $errText }
+}
+function T4-Req([int]$id, [string]$name, [hashtable]$toolArgs) {
+    $pairs = @()
+    foreach ($k in $toolArgs.Keys) { $pairs += ('"' + $k + '":"' + (JsonEsc ([string]$toolArgs[$k])) + '"') }
+    return '{"jsonrpc":"2.0","id":' + $id + ',"method":"tools/call","params":{"name":"' + $name + '","arguments":{' + ($pairs -join ',') + '}}}'
+}
+
+# T4-1: 4 concurrent slow requests finish in parallel and preserve response order
+$t4ConcIn = @(
+    (T4-Req 1 'run' @{ command = 'echo A; ping -n 3 127.0.0.1 >nul'; shell = 'cmd'; timeout_sec = 20 }),
+    (T4-Req 2 'run' @{ command = 'echo B; ping -n 3 127.0.0.1 >nul'; shell = 'cmd'; timeout_sec = 20 }),
+    (T4-Req 3 'run' @{ command = 'echo C; ping -n 3 127.0.0.1 >nul'; shell = 'cmd'; timeout_sec = 20 }),
+    (T4-Req 4 'run' @{ command = 'echo D; ping -n 3 127.0.0.1 >nul'; shell = 'cmd'; timeout_sec = 20 })
+)
+$t4Conc = Run-T4Live $t4ConcIn 4 25000 @{ ZOPS_CONCURRENCY = '4' }
+$t4Obj = @()
+foreach ($l in $t4Conc.lines) { try { $t4Obj += (ConvertFrom-Json $l) } catch {} }
+$idsOk = ($t4Obj.Count -eq 4) -and (($t4Obj | ForEach-Object { $_.id }) -join ',') -eq '1,2,3,4'
+$lines = $t4Conc.lines
+$allValid = @($lines | Where-Object { ($_ -match '^\{"jsonrpc"') -and (-not $_.Contains('\n{\"jsonrpc\"')) }).Count -eq 4
+Assert 'M1B-T4 concurrent calls return all 4 responses in order' ($idsOk -and ($t4Obj[0].result.isError -eq $false)) ('ids=' + (($t4Obj | ForEach-Object { $_.id }) -join ',') + ' err=' + $t4Conc.stderr)
+Assert 'M1B-T4 concurrent output lines never interleave' ($allValid -and ($lines.Count -eq 4)) ('lines=' + $lines.Count)
+
+# T4-2: notifications/cancelled stops an in-flight run and kills its child tree
+$t4Marker = 'ZOPT4KILL' + [Guid]::NewGuid().ToString('N')
+$t4Cancel = Run-T4Live @(
+    (T4-Req 11 'run' @{ command = ('echo ' + $t4Marker + '; ping -n 20 127.0.0.1 >nul'); shell = 'cmd'; timeout_sec = 30 }),
+    (T4-Req 12 'run' @{ command = 'echo FAST'; shell = 'cmd'; timeout_sec = 10 }),
+    '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11}}',
+    '{"jsonrpc":"2.0","id":13,"method":"ping"}'
+) 3 20000 @{ ZOPS_CONCURRENCY = '4' }
+$c11 = $null; $c12 = $null
+foreach ($l in $t4Cancel.lines) {
+    try { $m = ConvertFrom-Json $l; if ($m.id -eq 11) { $c11 = $m }; if ($m.id -eq 12) { $c12 = $m } } catch {}
+}
+Assert 'M1B-T4 cancelled request gets structured error' (($null -ne $c11) -and ($c11.result.isError -eq $true) -and (([string]$c11.result.content[0].text) -match 'cancelled')) ([string]$c11.result.content[0].text)
+Assert 'M1B-T4 sibling concurrent request still succeeds' (($null -ne $c12) -and ($c12.result.isError -eq $false) -and (([string]$c12.result.content[0].text) -match 'FAST')) ([string]$c12.result.content[0].text)
+Start-Sleep -Milliseconds 400
+$orphan = @(Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t4Marker) })
+Assert 'M1B-T4 cancelled child process tree has no orphans' ($orphan.Count -eq 0) ('orphans=' + $orphan.Count)
+
+# T4-3: a real UDP listener is discoverable by the port tool
+$udpListener = [System.Net.Sockets.UdpClient]::new([System.Net.IPAddress]::Loopback, 0)
+$udpPort = ([System.Net.IPEndPoint]$udpListener.Client.LocalEndPoint).Port
+$udpIn = Join-Path $tmp 't4-udp-in.jsonl'
+$udpOut = Join-Path $tmp 't4-udp-out.jsonl'
+$udpErr = Join-Path $tmp 't4-udp-err.txt'
+[System.IO.File]::WriteAllLines($udpIn, @((Req 21 'port' @{ port = $udpPort })), $u8n)
+$rUdp = Run-M1AServer $udpIn $udpOut $udpErr @{}
+$udpText = if ($null -ne $rUdp.responses[21]) { [string]$rUdp.responses[21].result.content[0].text } else { '' }
+Assert 'M1B-T4 UDP listening port is discoverable' (($udpText -match ('UDP .*:' + $udpPort + ' ')) -and ($udpText -notmatch 'nothing listening')) ('port=' + $udpPort + ' text=' + $udpText.Substring(0, [Math]::Min(200, $udpText.Length)))
+try { $udpListener.Close() } catch {}
+
+# T4-4: cancelling one of two concurrent slow runs leaves the sibling intact (req-key isolation)
+$t4Marker2 = 'ZOPT4ISO' + [Guid]::NewGuid().ToString('N')
+$t4Iso = Run-T4Live @(
+    (T4-Req 31 'run' @{ command = ('echo ' + $t4Marker2 + '; ping -n 20 127.0.0.1 >nul'); shell = 'cmd'; timeout_sec = 30 }),
+    (T4-Req 32 'run' @{ command = 'echo SIBLING & ping -n 4 127.0.0.1 >nul'; shell = 'cmd'; timeout_sec = 20 }),
+    '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":31}}'
+) 4 25000 @{ ZOPS_CONCURRENCY = '4' }
+$c31 = $null; $c32 = $null
+foreach ($l in $t4Iso.lines) {
+    try { $m = ConvertFrom-Json $l; if ($m.id -eq 31) { $c31 = $m }; if ($m.id -eq 32) { $c32 = $m } } catch {}
+}
+# PowerShell -and does not short-circuit: never index .content[0] on a possibly-missing response
+$c31Text = ''; $c32Text = ''
+if ($null -ne $c31) { $ct = @($c31.result.content); if ($ct.Count -gt 0) { $c31Text = [string]$ct[0].text } }
+if ($null -ne $c32) { $ct = @($c32.result.content); if ($ct.Count -gt 0) { $c32Text = [string]$ct[0].text } }
+Assert 'M1B-T4 cancelled concurrent run gets structured error' (($null -ne $c31) -and ($c31.result.isError -eq $true) -and ($c31Text -match 'cancelled')) ($c31Text + ' lines=' + @($t4Iso.lines).Count)
+Assert 'M1B-T4 concurrent sibling slow run completes fully' (($null -ne $c32) -and ($c32.result.isError -eq $false) -and ($c32Text -match 'SIBLING')) ($c32Text + ' lines=' + @($t4Iso.lines).Count)
+Start-Sleep -Milliseconds 400
+$orphan2 = @(Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t4Marker2) })
+Assert 'M1B-T4 cancelled concurrent run leaves no orphans' ($orphan2.Count -eq 0) ('orphans=' + $orphan2.Count)
+
+# M1B-FIX3 (P3-1): a cancelled in-flight call must not inject host noise into stdout.
+# T4-4 above cancelled an in-flight run; its captured stdout (blank lines included) is checked here.
+$fix3Blank = 0
+$fix3Bad = 0
+$fix3NonEmpty = 0
+foreach ($l in @($t4Iso.lines)) {
+    $t = $l.TrimEnd("`r")
+    if ($t.Trim() -eq '') { $fix3Blank++; continue }
+    $fix3NonEmpty++
+    try { $null = [System.Text.Json.JsonDocument]::Parse($t) } catch { $fix3Bad++ }
+}
+Assert 'M1B-FIX3 cancelled in-flight call emits no blank stdout lines' ((@($t4Iso.lines).Count -gt 0) -and ($fix3Blank -eq 0)) ('lines=' + @($t4Iso.lines).Count + ' blank=' + $fix3Blank)
+Assert 'M1B-FIX3 cancelled in-flight call stdout is valid JSON on every line' (($fix3NonEmpty -gt 0) -and ($fix3Bad -eq 0) -and ($fix3NonEmpty -eq @($t4Iso.lines).Count)) ('json=' + $fix3NonEmpty + ' bad=' + $fix3Bad + ' total=' + @($t4Iso.lines).Count)
+
+# --- diffcase: no-git fallback diff must be case-sensitive (ZOPS_DISABLE_GIT=1) ---
+$dcBeta = Join-Path $tmp 'dc-lower.txt'
+$dcBetaUpper = Join-Path $tmp 'dc-upper.txt'
+$dcSame = Join-Path $tmp 'dc-same.txt'
+[System.IO.File]::WriteAllText($dcBeta, ("head`nbeta`ntail"), $u8n)
+[System.IO.File]::WriteAllText($dcBetaUpper, ("head`nBETA`ntail"), $u8n)
+[System.IO.File]::WriteAllText($dcSame, ("head`nbeta`ntail"), $u8n)
+$dcIn = Join-Path $tmp 'dc-in.jsonl'
+$dcOut = Join-Path $tmp 'dc-out.jsonl'
+$dcErr = Join-Path $tmp 'dc-err.txt'
+$dcReq = @(
+    (Req 1 'diff' @{ a = $dcBeta; b = $dcBetaUpper }),
+    (Req 2 'diff' @{ a = $dcBeta; b = $dcSame })
+)
+[System.IO.File]::WriteAllLines($dcIn, $dcReq, $u8n)
+$rDc = Run-M1AServer $dcIn $dcOut $dcErr @{ ZOPS_DISABLE_GIT = '1' }
+$tDc1 = [string]$rDc.responses[1].result.content[0].text
+$tDc2 = [string]$rDc.responses[2].result.content[0].text
+Assert 'DIFFCASE no-git case-only change is coarse diff not identical' (($rDc.responses[1].result.isError -eq $false) -and $tDc1.Contains('coarse diff') -and ($tDc1 -notmatch 'identical') -and $tDc1.Contains('- beta') -and $tDc1.Contains('+ BETA')) ([string]$tDc1)
+Assert 'DIFFCASE no-git case-only change prefix/suffix counts' ($tDc1.Contains('common prefix 1 lines, common suffix 1 lines') -and $tDc1.Contains('changed region: a[2..2] (1 lines) -> b[2..2] (1 lines)')) ([string]$tDc1)
+Assert 'DIFFCASE no-git identical content still identical' ($tDc2 -match 'identical') ([string]$tDc2)
+# --- diffcase2: single-line / empty-file no-git diff must stay line-indexed (BUG-1) ---
+$dsBeta = Join-Path $tmp 'ds-lower.txt'
+$dsBetaUpper = Join-Path $tmp 'ds-upper.txt'
+$dsBetaLast = Join-Path $tmp 'ds-tail.txt'
+$dsEmpty = Join-Path $tmp 'ds-empty.txt'
+$dsOnly = Join-Path $tmp 'ds-only.txt'
+[System.IO.File]::WriteAllText($dsBeta, 'beta', $u8n)
+[System.IO.File]::WriteAllText($dsBetaUpper, 'BETA', $u8n)
+[System.IO.File]::WriteAllText($dsBetaLast, 'betA', $u8n)
+[System.IO.File]::WriteAllText($dsEmpty, '', $u8n)
+[System.IO.File]::WriteAllText($dsOnly, 'only', $u8n)
+$dsIn = Join-Path $tmp 'ds-in.jsonl'
+$dsOut = Join-Path $tmp 'ds-out.jsonl'
+$dsErr = Join-Path $tmp 'ds-err.txt'
+$dsReq = @(
+    (Req 1 'diff' @{ a = $dsBeta; b = $dsBetaUpper }),
+    (Req 2 'diff' @{ a = $dsBeta; b = $dsBetaLast }),
+    (Req 3 'diff' @{ a = $dsEmpty; b = $dsOnly }),
+    (Req 4 'diff' @{ a = $dsBeta; b = $dsBeta })
+)
+[System.IO.File]::WriteAllLines($dsIn, $dsReq, $u8n)
+$rDs = Run-M1AServer $dsIn $dsOut $dsErr @{ ZOPS_DISABLE_GIT = '1' }
+$tDs1 = [string]$rDs.responses[1].result.content[0].text
+$tDs2 = [string]$rDs.responses[2].result.content[0].text
+$tDs3 = [string]$rDs.responses[3].result.content[0].text
+$tDs4 = [string]$rDs.responses[4].result.content[0].text
+Assert 'DIFFCASE2 no-git single-line beta vs BETA shows full lines' (($rDs.responses[1].result.isError -eq $false) -and $tDs1.Contains('coarse diff') -and $tDs1.Contains('common prefix 0 lines, common suffix 0 lines') -and $tDs1.Contains('- beta') -and $tDs1.Contains('+ BETA')) ([string]$tDs1)
+Assert 'DIFFCASE2 no-git single-line beta vs betA shows full changed lines' (($tDs2.Contains('common prefix 0 lines, common suffix 0 lines') -and $tDs2.Contains('changed region: a[1..1] (1 lines) -> b[1..1] (1 lines)') -and $tDs2.Contains('- beta') -and $tDs2.Contains('+ betA'))) ([string]$tDs2)
+Assert 'DIFFCASE2 no-git empty vs single line shows full added line' (($tDs3.Contains('changed region: a[1..0] (0 lines) -> b[1..1] (1 lines)') -and $tDs3.Contains('+ only'))) ([string]$tDs3)
+Assert 'DIFFCASE2 no-git identical single line still identical' ($tDs4 -match 'identical') ([string]$tDs4)
+# --- grepdef: outline definitions dir scan must stay line-indexed for single-line files ---
+$gdDir = Join-Path $tmp 'gd-single'
+[void][System.IO.Directory]::CreateDirectory($gdDir)
+[System.IO.File]::WriteAllText((Join-Path $gdDir 'gd-single-def.py'), 'def alpha(): pass', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $gdDir 'gd-single-class.py'), 'class Beta: pass', $u8n)
+[System.IO.File]::WriteAllText((Join-Path $gdDir 'gd-multi.py'), ("def gamma():`n    return 1"), $u8n)
+$gdIn = Join-Path $tmp 'gd-in.jsonl'
+$gdOut = Join-Path $tmp 'gd-out.jsonl'
+$gdErr = Join-Path $tmp 'gd-err.txt'
+$gdReq = @(
+    (Req 1 'outline' @{ path = $gdDir })
+)
+[System.IO.File]::WriteAllLines($gdIn, $gdReq, $u8n)
+$rGd = Run-M1AServer $gdIn $gdOut $gdErr @{}
+$tGd = [string]$rGd.responses[1].result.content[0].text
+Assert 'GREPDEF outline dir scan reports single-line def full line' (($rGd.responses[1].result.isError -eq $false) -and $tGd.Contains('gd-single-def.py') -and $tGd.Contains('1: def alpha(): pass')) ([string]$tGd)
+Assert 'GREPDEF outline dir scan reports single-line class full line' ($tGd.Contains('gd-single-class.py') -and $tGd.Contains('1: class Beta: pass')) ([string]$tGd)
+Assert 'GREPDEF outline dir scan keeps multi-line def control' ($tGd.Contains('gd-multi.py') -and $tGd.Contains('1: def gamma():') -and $tGd.Contains('3 files scanned, 3 definitions')) ([string]$tGd)
+# --- GREPDEF1: outline single-file definitions stay line-indexed for single-line files ---
+$g1Dir = Join-Path $tmp 'g1-single'
+[void][System.IO.Directory]::CreateDirectory($g1Dir)
+$g1Def = Join-Path $g1Dir 'g1-single-def.py'
+$g1Class = Join-Path $g1Dir 'g1-single-class.py'
+$g1Multi = Join-Path $g1Dir 'g1-multi.py'
+[System.IO.File]::WriteAllText($g1Def, 'def alpha(): pass', $u8n)
+[System.IO.File]::WriteAllText($g1Class, "class Beta: pass`n", $u8n)
+[System.IO.File]::WriteAllText($g1Multi, ("def gamma():`n    return 1"), $u8n)
+$g1In = Join-Path $tmp 'g1-in.jsonl'
+$g1Out = Join-Path $tmp 'g1-out.jsonl'
+$g1Err = Join-Path $tmp 'g1-err.txt'
+$g1Req = @(
+    (Req 1 'outline' @{ path = $g1Def }),
+    (Req 2 'outline' @{ path = $g1Class }),
+    (Req 3 'outline' @{ path = $g1Multi })
+)
+[System.IO.File]::WriteAllLines($g1In, $g1Req, $u8n)
+$rG1 = Run-M1AServer $g1In $g1Out $g1Err @{}
+$tG1Def = [string]$rG1.responses[1].result.content[0].text
+$tG1Class = [string]$rG1.responses[2].result.content[0].text
+$tG1Multi = [string]$rG1.responses[3].result.content[0].text
+Assert 'GREPDEF1 outline single-file reports single-line def full line' (($rG1.responses[1].result.isError -eq $false) -and $tG1Def.Contains('| 1 lines') -and $tG1Def.Contains('1: def alpha(): pass')) ([string]$tG1Def)
+Assert 'GREPDEF1 outline single-file reports single-line class full line' (($rG1.responses[2].result.isError -eq $false) -and $tG1Class.Contains('| 1 lines') -and $tG1Class.Contains('1: class Beta: pass')) ([string]$tG1Class)
+Assert 'GREPDEF1 outline single-file keeps multi-line def control' (($rG1.responses[3].result.isError -eq $false) -and $tG1Multi.Contains('| 2 lines') -and $tG1Multi.Contains('1: def gamma():')) ([string]$tG1Multi)
+# --- D7PERF: status/doctor must avoid unbounded child spawns (ZCode host 30s cap) ---
+$srvText = [System.IO.File]::ReadAllText($server)
+function Get-ServerFuncBody([string]$src, [string]$startMarker, [string]$endMarker) {
+    $i = $src.IndexOf($startMarker)
+    if ($i -lt 0) { return '' }
+    $j = $src.IndexOf($endMarker, $i + $startMarker.Length)
+    if ($j -lt 0) { return $src.Substring($i) }
+    return $src.Substring($i, $j - $i)
+}
+$bodyShell = Get-ServerFuncBody $srvText 'function Get-ProgramVersionLabel' '# ---------- 0.3.0 helpers'
+$bodyBoundedGit = Get-ServerFuncBody $srvText 'function Invoke-BoundedGit' 'function Invoke-ToolStatus'
+$bodyStatus = Get-ServerFuncBody $srvText 'function Invoke-ToolStatus' '# ---------- tool: glob ----------'
+$bodyDoctor = Get-ServerFuncBody $srvText 'function Invoke-ToolDoctor' '# ---------- tool: notes ----------'
+Assert 'D7PERF Find-ShellProgram resolves versions without child spawn' ((($bodyShell -notmatch '&\s*\$c') -and ($bodyShell -notmatch '--version') -and ($bodyShell -notmatch '-NoProfile')) -and (($bodyShell -match 'FileVersionInfo') -and ($bodyShell -match 'PSVersionTable\.PSVersion'))) ('body len: ' + $bodyShell.Length)
+Assert 'D7PERF status git calls are bounded' ((($bodyStatus -notmatch '&\s*\$git') -and ($bodyStatus -match 'Invoke-BoundedGit')) -and (($bodyBoundedGit -match 'WaitForExit\(\$timeoutMs\)') -and ($bodyBoundedGit -match '\.Kill\('))) ('status len: ' + $bodyStatus.Length + ' helper len: ' + $bodyBoundedGit.Length)
+Assert 'D7PERF Invoke-ToolDoctor has no child spawn' ($bodyDoctor -notmatch '&\s*\$') ('body len: ' + $bodyDoctor.Length)
+$t11D7 = [string](Get-RespText 11)
+Assert 'D7PERF doctor pwsh version line stays in-process' ($t11D7 -match 'OK\s+shell pwsh -> pwsh 7\.') ($t11D7)
+Assert 'D7PERF doctor reports all 4 shells' ((($t11D7 -match 'OK\s+shell cmd') -and ($t11D7 -match 'OK\s+shell powershell -> powershell')) -and (($t11D7 -match 'OK\s+shell pwsh -> pwsh 7\.') -and ($t11D7 -match 'OK\s+shell bash'))) ($t11D7)
+$t10D7 = [string](Get-RespText 10)
+Assert 'D7PERF status git and files stay intact' ((($t10D7 -match 'git:') -and ($t10D7 -notmatch 'fatal')) -and ($t10D7 -match 'files: \d+ scanned')) ($t10D7)
+$d7In = Join-Path $tmp 'd7-in.jsonl'
+$d7Out = Join-Path $tmp 'd7-out.jsonl'
+$d7Err = Join-Path $tmp 'd7-err.txt'
+$d7Req = @(
+    (Req 1 'status' @{ path = $tmp }),
+    (Req 2 'doctor' @{})
+)
+if ($r22ok) { $d7Req += (Req 3 'status' @{ path = $r22repo }) }
+[System.IO.File]::WriteAllLines($d7In, $d7Req, $u8n)
+$d7Sw = [System.Diagnostics.Stopwatch]::StartNew()
+$rD7 = Run-M1AServer $d7In $d7Out $d7Err @{}
+$d7Sw.Stop()
+$tD7Status = [string]$rD7.responses[1].result.content[0].text
+$tD7Doctor = [string]$rD7.responses[2].result.content[0].text
+Assert 'D7PERF status+doctor finish within 25s host budget' (($rD7.responses.Count -ge $d7Req.Count) -and ($d7Sw.ElapsedMilliseconds -lt 25000)) ('elapsed=' + $d7Sw.ElapsedMilliseconds + 'ms responses=' + $rD7.responses.Count)
+Assert 'D7PERF live status/doctor keep git and shell lines' ((($tD7Status -match 'git:') -and ($tD7Status -match 'files:')) -and (($tD7Doctor -match 'OK\s+shell pwsh -> pwsh 7\.') -and ($tD7Doctor -match 'OK\s+shell bash'))) ('status=' + $tD7Status.Substring(0, [Math]::Min(120, $tD7Status.Length)) + ' | doctor=' + $tD7Doctor.Substring(0, [Math]::Min(160, $tD7Doctor.Length)))
+if ($r22ok) {
+    $tD7Git = [string]$rD7.responses[3].result.content[0].text
+    Assert 'D7PERF status last-commit line survives bounded git' ($tD7Git -match '(?m)^last: [0-9a-f]{7,} ') ($tD7Git)
+} else {
+    Write-Output 'SKIP  D7PERF last-commit fixture unavailable'
+}
 # --- P6 (milestone): docs-vs-server drift asserts (KEEP THESE LAST) ---
 $readmePath = Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md'
 $rl = @([System.IO.File]::ReadAllLines($readmePath))

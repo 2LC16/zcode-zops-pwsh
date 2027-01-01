@@ -11,8 +11,8 @@ AI coding agents burn most of their tokens on things that are not the task: full
 ## Requirements
 
 - Windows 10/11
-- PowerShell 5.1 (built into Windows) — nothing else required
-- Optional: [Git](https://git-scm.com/) (better diffs), PowerShell 7 (`pwsh`), any Node.js runtime — all auto-detected, all optional
+- PowerShell 7 (`pwsh`) — required
+- Optional: [Git](https://git-scm.com/) (better diffs), any Node.js runtime — all auto-detected, all optional
 
 ## Install
 
@@ -47,7 +47,7 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `glob` | File-name glob enumeration (`**/*.ps1`, `src/**/*.ts`): flat path list, newest first, capped |
 | `run` | Shell runner (cmd/PowerShell/pwsh/bash): capped output with line-number-sampled middle, timeout tree-kill, rtk-style `smart` filtering, dangerous-command gate, secret masking, 90s cross-turn dedup (`force` bypasses) |
 | `edit` | Atomic find/replace with `expected_count` guard — 0 hits or mismatch = error, nothing written |
-| `write` | Create new files with explicit encoding (complements `edit`); `.ps1`/`.psm1` default to utf8-bom so PS 5.1 parses non-ASCII scripts |
+| `write` | Create new files with explicit encoding (complements `edit`); `.ps1`/`.psm1` default to utf8-bom so non-ASCII scripts also survive Windows PowerShell 5.1 |
 | `diff` | Capped two-file diff via git, coarse fallback without |
 | `outline` | Code skeleton scan: def/class/fn/interface per language, file or dir |
 | `status` | One-call workspace snapshot: git, file totals, largest files, big logs, disk |
@@ -85,6 +85,12 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `ZOPS_DISABLE_GIT` | Set to force git-off fallback paths (coarse diff, no git in status/doctor). |
 | `ZOPS_READONLY` | Set to 1/true/yes/on: the file-writing tools (edit, write, replace with apply:true, notes set/delete/clear) refuse with a read-only error and write nothing. Anything else (or unset) = full mode. tools/list marks the four tools while active. Scope note: `run` still executes commands (the dangerous-command gate stays in force) and `port` kill still stops processes. |
 | `ZOPS_PACK` | Set to 1/true/yes/on at server start to register the optional `pack` tool (18 tools instead of 17). Default off. |
+| `ZOPS_TOOL_CATALOG` | With `ZOPS_PACK=1`, set to 1/true/yes/on to register the opt-in `tool_catalog` meta tool (name + short signature/description, optional `query` keyword filter). Default off. |
+| `ZOPS_DENY_TOOLS` | Comma-separated tool names hidden from `tools/list` and refused on `tools/call`, e.g. `run,port`. Default unset (all 17 visible). |
+| `ZOPS_MAX_OUTPUT` | Per-response `part` character cap; over-limit replies are replaced with `{part, truncated, omitted_chars, limit}`. It limits `part` characters only — the full JSON line can be slightly longer due to escaping and wrapper fields. Default 0 (no cap). |
+| `ZOPS_MAX_INPUT_LINE` | Max stdin line length in characters; over-limit lines get a `-32600` error and the session continues. Default 0 (no cap). |
+| `ZOPS_MAX_JSON_DEPTH` | Max JSON nesting depth for `ConvertFrom-Json`; over-deep lines get `-32600` and malformed lines get `-32700` parse error; the session continues. Default 0 (PowerShell default). |
+| `ZOPS_CONCURRENCY` | Max concurrent `tools/call` workers (1-16), default 1. Responses are emitted in request order; `notifications/cancelled` with `requestId` stops an in-flight call and kills its child process tree. |
 
 ## Notes and limits
 
@@ -96,15 +102,15 @@ C:\Users\<you>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 - Text files whose first bytes look like a known binary signature (MZ/PK/GIF/RIFF/PDF/gzip/7z/ELF/JPEG/PNG) are skipped by `grep`/`replace` as binary.
 - `replace` patterns match per UTF-16 code unit — an astral character (emoji, CJK Ext-B) is two units, so wide patterns like `\S` replace it with two characters; use the literal surrogate pair to replace it whole.
 - `run`/`grep` dedup identical large outputs (≥1024 chars) within 90 seconds as a stub pointing at the earlier result; `force: true` bypasses. The dedup map lives in the server process, so it spans turns in a live session but never triggers across separate stdio spawns.
+- **Standard-library only core**: `mcp/server.ps1` has zero external module or package dependencies — JSON, encoding, regex, filesystem and process plumbing all come from PowerShell 7 / .NET BCL. The only exceptions are tools that intentionally invoke built-in OS executables or platform APIs: `run` (shell exe), `port` (Get-NetTCPConnection/Get-NetUDPConnection/Get-Process/Stop-Process), `diff` (git), `status` (git + .NET DriveInfo), `doctor` (shell/tool probes), `http` (.NET HttpWebRequest), plus kernel32 P/Invoke (`SetHandleInformation`) and .NET `DriveInfo`. Nothing is downloaded or installed at runtime.
 
 ## Testing
 
 ```powershell
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 ```
 
-174 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips + read-only gate + opt-in pack + README/tools-list drift guards). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes. `test_ps51.ps1` is the PS 5.1 gate: real-5.1 parser check, PS7-only syntax blacklist scan, and a full suite run under the real 5.1 engine (override the child powershell path with `ZOPS_TEST_PSEXE`).
+227 end-to-end assertions over stdio JSON-RPC (all 17 tools + error paths + encoding round-trips + read-only gate + opt-in pack + README/tools-list drift guards). The suite drives the real server process through stdin/stdout file redirection, so it is deterministic and needs no interactive pipes. It is the single test suite; the retired PS 5.1 gate lives in `archive/ps51/test_ps51.ps1` for reference only (not part of the current baseline).
 
 ## Credits
 

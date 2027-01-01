@@ -1,19 +1,23 @@
 # zops MCP server (stdio JSON-RPC 2.0).
-# Pure PowerShell 5.1, zero dependencies. Keep this file ASCII-only: it is read
-# as ANSI when saved without BOM, so any non-ASCII literal would corrupt parsing.
-# JSON output is assembled manually because ConvertTo-Json in PS 5.1 collapses
+# Pure PowerShell 7 (pwsh), zero dependencies. Kept ASCII-only for portability.
+# JSON output is assembled manually because ConvertTo-Json collapses
 # single-element arrays, which breaks the MCP content[] shape.
 
 $ErrorActionPreference = 'Stop'
 
 $script:ServerName = 'zops'
-    $script:ServerVersion = '0.4.0'
+    $script:ServerVersion = '0.4.1'
 $script:DefaultProtocol = '2024-11-05'
 $script:MaxFileBytes = 50MB
 $script:MaxGrepFileBytes = 20MB
 $script:MaxGrepFiles = 5000
 $script:MaxLineChars = 2000
 $script:MaxMatchChars = 500
+$script:MaxOutputChars = 0
+$script:MaxInputLineChars = 0
+$script:MaxJsonDepth = 0
+$script:DenyTools = @()
+$script:CatalogEnabled = $false
 # v0.4.0 cross-turn dedup: in-process map of recent large-output fingerprints.
 # The live MCP process is long-lived, so this spans turns; stdio probe spawns
 # start fresh and simply never trigger it.
@@ -27,6 +31,43 @@ try {
     $roRaw = [string]$env:ZOPS_READONLY
     if ($roRaw -and (@('1', 'true', 'yes', 'on') -contains $roRaw.Trim().ToLowerInvariant())) { $script:ReadOnly = $true }
 } catch {}
+function Get-EnvInt([string]$name) {
+    try {
+        $v = [string](Get-Item -LiteralPath ("Env:" + $name) -ErrorAction SilentlyContinue).Value
+        if ($v -match '^[0-9]+$') { return [int]$v }
+    } catch {}
+    return 0
+}
+# T1: comma-separated tool names hidden from tools/list and refused on tools/call.
+$script:DenyTools = @(
+    try {
+        ([string]$env:ZOPS_DENY_TOOLS).Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
+    } catch {}
+)
+# T2: global output cap, input line cap, JSON nesting depth guard (0 = off).
+$script:MaxOutputChars = Get-EnvInt 'ZOPS_MAX_OUTPUT'
+$script:MaxInputLineChars = Get-EnvInt 'ZOPS_MAX_INPUT_LINE'
+$script:MaxJsonDepth = Get-EnvInt 'ZOPS_MAX_JSON_DEPTH'
+# T3: opt-in tool_catalog meta tool (ZOPS_PACK=1 plus ZOPS_TOOL_CATALOG=1).
+# T4: concurrency, cancellation and ordered responses (all bounded).
+$global:ZopsConcurrency = 1
+try {
+    $cv = Get-EnvInt 'ZOPS_CONCURRENCY'
+    if ($cv -ge 1 -and $cv -le 16) { $global:ZopsConcurrency = $cv }
+} catch {}
+$global:ZopsActiveJobs = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
+$global:ZopsCancelledIds = [System.Collections.Concurrent.ConcurrentDictionary[string, bool]]::new()
+$global:ZopsCancelledChildProcs = [System.Collections.Concurrent.ConcurrentDictionary[string, System.Collections.Concurrent.ConcurrentBag[object]]]::new()
+$global:ZopsResponseBuffer = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
+$global:ZopsCallSeq = 0
+$global:ZopsNextResponse = 1
+$global:ZopsIss = $null
+$global:ZopsRunspacePool = $null
+$script:CatalogEnabled = $false
+try {
+    $catRaw = [string]$env:ZOPS_TOOL_CATALOG
+    if ($catRaw -and (@('1', 'true', 'yes', 'on') -contains $catRaw.Trim().ToLowerInvariant())) { $script:CatalogEnabled = $true }
+} catch {}
 function Assert-Writable([string]$what) {
     if ($script:ReadOnly) { throw "zops: read-only mode is ON (ZOPS_READONLY) - $what refused; clear ZOPS_READONLY to write" }
 }
@@ -35,6 +76,11 @@ function Assert-Writable([string]$what) {
 $script:StdIn = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
 $script:StdOut = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
 $script:StdOut.AutoFlush = $true
+# P3-1: pwsh 7.7 ConsoleHost writes a bare newline to Console.Out when a stopped
+# pipeline unwinds (e.g. BeginStop on cancel). Sink Console.Out so that host
+# noise never reaches the protocol stdout stream; protocol JSON still goes
+# only through $script:StdOut, which wraps the original stdout handle.
+[Console]::SetOut([System.IO.TextWriter]::Null)
 
 # ---------- JSON writer ----------
 $script:ReJsonEscape = [regex]'["\x00-\x1f\\]'
@@ -550,6 +596,16 @@ function Invoke-ToolTree($toolArgs) {
 }
 
 # ---------- tool: run ----------
+# D7PERF: resolve version labels without spawning a child process. In the ZCode
+# host, child PowerShell/git probes are extremely slow and pushed status/doctor
+# past the 30s MCP call cap; pwsh7 is the only supported runtime.
+function Get-ProgramVersionLabel([string]$path) {
+    try {
+        $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+        if ($vi -and $vi.ProductVersion) { return ([string]$vi.ProductVersion).Trim() }
+    } catch {}
+    return ''
+}
 function Find-ShellProgram([string]$want) {
     $candidates = @()
     if ($want -eq 'pwsh') {
@@ -561,17 +617,15 @@ function Find-ShellProgram([string]$want) {
             'C:\Program Files\Git\bin\bash.exe',
             'C:\Program Files\Git\usr\bin\bash.exe',
             'C:\Program Files (x86)\Git\bin\bash.exe',
+            'E:\Git\bin\bash.exe',
+            'E:\Git\usr\bin\bash.exe',
             (Join-Path $env:LOCALAPPDATA 'Programs\Git\bin\bash.exe')
         )
         $cmd = Get-Command bash.exe -ErrorAction SilentlyContinue
         if ($cmd -and $cmd.Source -notlike 'C:\Windows\*') { $candidates += $cmd.Source }
     } elseif ($want -eq 'powershell') {
-        # Prefer the real Windows PowerShell 5.1 in System32: a PATH
-        # 'powershell' may be a shim or a policy-restricted PowerShell 7.
-        $sys51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        if ([System.IO.File]::Exists($sys51)) { $candidates += $sys51 }
         $cmd = Get-Command powershell.exe -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source -ne $sys51) { $candidates += $cmd.Source }
+        if ($cmd) { $candidates += $cmd.Source }
     } elseif ($want -eq 'cmd') {
         return @{ prog = (Join-Path $env:WINDIR 'System32\cmd.exe'); shell = 'cmd' }
     }
@@ -579,15 +633,14 @@ function Find-ShellProgram([string]$want) {
         if ($c -and [System.IO.File]::Exists($c)) {
             $label = $want
             if ($want -eq 'pwsh') {
-                try { $label = 'pwsh ' + (& $c -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null) } catch {}
-            } elseif ($want -eq 'bash') {
-                try { $label = 'bash ' + (& $c --version 2>$null | Select-Object -First 1) } catch {}
+                # current process is pwsh7; no child spawn needed
+                $label = 'pwsh ' + $PSVersionTable.PSVersion.ToString()
             } elseif ($want -eq 'powershell') {
-                # label carries the version so doctor/run output shows which 5.1
-                try {
-                    $pvs = ([string](& $c -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null)).Trim()
-                    if ($pvs -ne '') { $label = 'powershell ' + $pvs }
-                } catch {}
+                $pv = Get-ProgramVersionLabel $c
+                if ($pv -ne '') { $label = 'powershell ' + $pv }
+            } elseif ($want -eq 'bash') {
+                $pv = Get-ProgramVersionLabel $c
+                if ($pv -ne '') { $label = 'bash ' + $pv }
             }
             return @{ prog = $c; shell = $label }
         }
@@ -817,7 +870,7 @@ function Invoke-ToolRun($toolArgs) {
 
         $timedOut = $false
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        # CreateNoWindow is the only reliable window suppressor here: PS 5.1's
+        # CreateNoWindow is the only reliable window suppressor here:
         # Start-Process with -RedirectStandard* forces UseShellExecute=false, which
         # silently ignores -WindowStyle Hidden and pops a visible console per call.
         $pi = New-Object System.Diagnostics.ProcessStartInfo
@@ -829,6 +882,16 @@ function Invoke-ToolRun($toolArgs) {
         $pi.RedirectStandardOutput = $true
         $pi.RedirectStandardError = $true
         $proc = New-Object System.Diagnostics.Process
+        $reqKey = [string]$ZopsRunReqKey
+        if ($reqKey -and $global:ZopsCancelledChildProcs -ne $null) {
+            $bag = $null
+            if (-not $global:ZopsCancelledChildProcs.TryGetValue($reqKey, [ref]$bag)) {
+                $bag = New-Object 'System.Collections.Concurrent.ConcurrentBag[object]'
+                [void]$global:ZopsCancelledChildProcs.TryAdd($reqKey, $bag)
+            }
+            $bag.Add($proc)
+            if ($global:ZopsCancelledIds.ContainsKey($reqKey)) { Stop-ZopsProcessTree $proc }
+        }
         $proc.StartInfo = $pi
         $stdoutText = ''
         $stderrText = ''
@@ -1034,7 +1097,8 @@ function Find-GitExe {
     $cands = @(
         (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe'),
         'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe'
+        'C:\Program Files (x86)\Git\cmd\git.exe',
+        'E:\Git\cmd\git.exe'
     )
     foreach ($c in $cands) {
         if ($c -and [System.IO.File]::Exists($c)) { return $c }
@@ -1175,7 +1239,7 @@ function Invoke-ToolDiff($toolArgs) {
     if ($git) {
         $outText = ''
         try {
-            # stdout only: git's CRLF warnings go to stderr, and 2>&1 under PS 5.1
+            # stdout only: git's CRLF warnings go to stderr, and 2>&1
             # turns them into ErrorRecords that blow up the pipeline (empty output
             # would be misread as "identical")
             $outText = (& $git diff --no-index --no-color "--unified=$ctx" -- $aPath $bPath | Out-String)
@@ -1200,13 +1264,13 @@ function Invoke-ToolDiff($toolArgs) {
     }
 
     # fallback without git: coarse prefix/suffix trim report
-    $la = Split-TextLines (Read-FileTextSmart $aPath)
-    $lb = Split-TextLines (Read-FileTextSmart $bPath)
-    if (($la -join "`n") -eq ($lb -join "`n")) { return "[zops:diff] $aPath vs $bPath | identical" }
+    $la = @(Split-TextLines (Read-FileTextSmart $aPath))
+    $lb = @(Split-TextLines (Read-FileTextSmart $bPath))
+    if (($la -join "`n") -ceq ($lb -join "`n")) { return "[zops:diff] $aPath vs $bPath | identical" }
     $n = [Math]::Min($la.Count, $lb.Count); $pre = 0
-    while ($pre -lt $n -and $la[$pre] -eq $lb[$pre]) { $pre++ }
+    while ($pre -lt $n -and $la[$pre] -ceq $lb[$pre]) { $pre++ }
     $suf = 0; $na = $la.Count; $nb = $lb.Count
-    while ($suf -lt ($n - $pre) -and $la[$na - 1 - $suf] -eq $lb[$nb - 1 - $suf]) { $suf++ }
+    while ($suf -lt ($n - $pre) -and $la[$na - 1 - $suf] -ceq $lb[$nb - 1 - $suf]) { $suf++ }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("[zops:diff] $aPath vs $bPath | git not found, coarse diff`n")
     [void]$sb.Append("common prefix $pre lines, common suffix $suf lines`n")
@@ -1248,7 +1312,7 @@ function Get-OutlinePatterns([string]$ext) {
 }
 
 # P5: .ps1 outline via the in-box PowerShell parser (System.Management.Automation.
-# Language.Parser, built into PS 5.1 - zero new dependencies). Collects the start
+# Language.Parser, built into PowerShell - zero new dependencies). Collects the start
 # lines of function definitions, class/enum types and param blocks - strictly more
 # than the old regex, which only saw 'function'. Returns an int array of 1-based
 # line numbers, or $null when the file has parse errors / the parser is unhappy;
@@ -1290,7 +1354,7 @@ function Invoke-ToolOutline($toolArgs) {
         $pats = Get-OutlinePatterns $ext
         if ($null -eq $pats) { throw "no outline patterns for '$ext'; use grep instead" }
         $rawText = Read-FileTextSmart $path
-        $lines = Split-TextLines $rawText
+        $lines = @(Split-TextLines $rawText)
         [void]$sb.Append("[zops:outline] $path | $($lines.Count) lines`n")
         if ($ext -eq '.ps1') {
             $astLines = Get-Ps1AstDefLines $path
@@ -1362,7 +1426,7 @@ function Invoke-ToolOutline($toolArgs) {
             if ($e.Length -gt 2MB) { continue }
             $filesScanned++
             $lines = $null
-            try { $lines = Split-TextLines (Read-FileTextSmart $e.FullName) } catch { continue }
+            try { $lines = @(Split-TextLines (Read-FileTextSmart $e.FullName)) } catch { continue }
             $fileHeaderDone = $false
             $fileDefs = 0
             for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -1396,6 +1460,36 @@ function Invoke-ToolOutline($toolArgs) {
 }
 
 # ---------- tool: status ----------
+# D7PERF: bounded git child process (no unbounded & $git on the status path).
+# Async stdout/stderr reads prevent pipe-buffer deadlock; a slow git is killed
+# after timeoutMs and reported as a non-blocking hint line.
+function Invoke-BoundedGit([string]$git, [string]$cwd, [string[]]$gitArgs, [int]$timeoutMs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $git
+    $psi.WorkingDirectory = $cwd
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in $gitArgs) { [void]$psi.ArgumentList.Add($a) }
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        if (-not $p.Start()) { return @{ ok = $false; text = ''; timedOut = $false } }
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($timeoutMs)) {
+            try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+            [void]$p.WaitForExit(1000)
+            return @{ ok = $false; text = ''; timedOut = $true }
+        }
+        return @{ ok = $true; text = $outTask.GetAwaiter().GetResult(); err = $errTask.GetAwaiter().GetResult(); timedOut = $false }
+    } catch {
+        return @{ ok = $false; text = ''; timedOut = $false }
+    } finally {
+        try { $p.Dispose() } catch {}
+    }
+}
 function Invoke-ToolStatus($toolArgs) {
     $cwd = Expand-ToolPath (Get-ArgString $toolArgs 'path')
     if (-not [System.IO.Directory]::Exists($cwd)) { $cwd = (Get-Location).Path }
@@ -1404,15 +1498,19 @@ function Invoke-ToolStatus($toolArgs) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("[zops:status] $(Get-DisplayPath $cwd)`n")
 
-    # git snapshot: one porcelain call for branch+dirty, one for last commit
+    # git snapshot: bounded porcelain call for branch+dirty, bounded last-commit call
     $git = Find-GitExe
     if ($git) {
+        $g1 = Invoke-BoundedGit $git $cwd @('status', '--porcelain', '-b') 5000
         $gs = ''
-        try { $gs = (& $git -C $cwd status --porcelain -b 2>&1 | Out-String).TrimEnd() } catch { $gs = '' }
-        # PS51-F1: PowerShell 7 does not throw on native stderr - the fatal
-        # text would otherwise leak in as a fake branch; treat it as no repo
-        if ($gs -match 'fatal: not a git repository') { $gs = '' }
-        if ($gs -ne '') {
+        if ($g1.ok) {
+            # stdout only: stderr warnings/fatal must not leak in as a fake branch
+            $gs = ([string]$g1.text).TrimEnd()
+            if ($gs -match 'fatal: not a git repository') { $gs = '' }
+        }
+        if ($g1.timedOut) {
+            [void]$sb.Append("git: status probe timed out (5s)`n")
+        } elseif ($gs -ne '') {
             $gl = @(($gs -replace "`r`n", "`n") -split "`n")
             $branch = $gl[0] -replace '^##\s*', ''
             $dirty = 0; $staged = 0
@@ -1426,13 +1524,15 @@ function Invoke-ToolStatus($toolArgs) {
                 if ($st -match '[MARCDT]') { $staged++ }
             }
             [void]$sb.Append("git: $branch | dirty $dirty file(s) ($staged staged)`n")
-            $log = ''
-            # quoted single token: an unquoted %s gets arg-split by git and dies;
-            # stdout only - CRLF warnings on stderr would pollute the line
-            try { $log = (& $git -C $cwd log -1 '--pretty=format:%h %s' 2>$null | Out-String).TrimEnd() } catch { $log = '' }
-            if ($log -ne '') {
-                if ($log.Length -gt 110) { $log = $log.Substring(0, 110) + ' ...' }
-                [void]$sb.Append("last: $log`n")
+            $g2 = Invoke-BoundedGit $git $cwd @('log', '-1', '--pretty=format:%h %s') 3000
+            if ($g2.ok) {
+                $log = ([string]$g2.text).TrimEnd()
+                if ($log -ne '') {
+                    if ($log.Length -gt 110) { $log = $log.Substring(0, 110) + ' ...' }
+                    [void]$sb.Append("last: $log`n")
+                }
+            } elseif ($g2.timedOut) {
+                [void]$sb.Append("git: last-commit probe timed out (3s)`n")
             }
         } else {
             [void]$sb.Append("git: not a repository`n")
@@ -1562,8 +1662,8 @@ function Invoke-ToolGlob($toolArgs) {
             if ($rel -match $rx) { [void]$hits.Add(@{ t = $e.LastWriteTimeUtc.Ticks; rel = $rel }) }
         }
     }
-    # R14-1: scriptblock form. PS 5.1's simple-property Sort-Object path
-    # scrambles hashtable input once the element count grows (~75 observed);
+    # R14-1: scriptblock form. The simple-property Sort-Object path scrambled
+    # hashtable input once the element count grew (~75 observed on PS 5.1);
     # the scriptblock form sorts correctly.
     $ordered = @($hits | Sort-Object -Property { [long]$_.t } -Descending)
     $shown = [Math]::Min($ordered.Count, $maxEntries)
@@ -1784,8 +1884,8 @@ function Invoke-ToolWrite($toolArgs) {
     if ($content.Length -gt 200000) { throw "content too long ($($content.Length) chars, limit 200000)" }
     $encName = (Get-ArgString $toolArgs 'encoding').ToLowerInvariant()
     if ($encName -eq '') {
-        # .ps1/.psm1 default to utf8-bom: PS 5.1 parses BOM-less scripts as
-        # ANSI/GBK, so non-ASCII PowerShell scripts need the BOM to survive
+        # .ps1/.psm1 default to utf8-bom so non-ASCII scripts also survive
+        # Windows PowerShell 5.1 (which parses BOM-less scripts as ANSI/GBK)
         $wext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
         if ($wext -eq '.ps1' -or $wext -eq '.psm1') { $encName = 'utf8-bom' } else { $encName = 'utf8' }
     }
@@ -1927,7 +2027,7 @@ function Test-ZopsUniformArray($node) {
         foreach ($p in $props) {
             $v = $p.Value
             if ($null -eq $v) { continue }
-            # R14-3: PS 5.1 ConvertFrom-Json parses 1.5/3.0 as System.Decimal.
+            # R14-3: ConvertFrom-Json parses 1.5/3.0 as System.Decimal.
             if ($v -isnot [string] -and $v -isnot [int] -and $v -isnot [long] -and $v -isnot [bool] -and $v -isnot [double] -and $v -isnot [decimal]) { return $false }
         }
     }
@@ -2036,7 +2136,24 @@ function Invoke-ToolPort($toolArgs) {
     $confirm = Get-ArgBool $toolArgs 'confirm' $false
     $rows = @()
     try { $rows += @(Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue) } catch {}
-    try { $rows += @(Get-NetUDPConnection -LocalPort $port -ErrorAction SilentlyContinue) } catch {}
+    try { $rows += @(Get-NetUDPEndpoint -LocalPort $port -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -ne '127.0.0.1' -or $_.OwningProcess -eq $PID }) } catch {}
+    if ($rows.Count -eq 0) {
+        # Runspace workers can see an empty Get-NetTCPConnection result on some
+        # Windows builds; netstat -ano is a reliable platform fallback.
+        try {
+            foreach ($proto in @('TCP', 'UDP')) {
+                $ns = @(& netstat -ano -p $proto 2>$null | Select-String (":" + $port + "(?![0-9])\s+"))
+                foreach ($ln in $ns) {
+                    $parts = ([string]$ln.Line -split '\s+' | Where-Object { $_ -ne '' })
+                    if ($parts.Count -lt ($proto -eq 'TCP' ? 5 : 4)) { continue }
+                    $local = $parts[1]
+                    # loopback in column 2/3 is a remote endpoint, not a local listener
+                    if ($proto -eq 'UDP' -and $local -match '^\d+\.\d+\.\d+\.\d+:(\d+)$' -and [int]$Matches[1] -ne $port) { continue }
+                    $rows += [pscustomobject]@{ LocalAddress = ($local -split ':')[0]; LocalPort = $port; State = $(if ($proto -eq 'TCP') { $parts[3] } else { $null }); OwningProcess = [int]$parts[-1] }
+                }
+            }
+        } catch {}
+    }
     if ($rows.Count -eq 0) { return "[zops:port] $port : nothing listening" }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("[zops:port] $port :`n")
@@ -2047,7 +2164,7 @@ function Invoke-ToolPort($toolArgs) {
         $pname = '?'
         try { $pname = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch { $pname = '(exited)' }
         $proto = 'TCP'
-        if ($null -eq $c.PSObject.Properties['State']) { $proto = 'UDP' }
+        if ($null -eq $c.PSObject.Properties['State'] -or $null -eq $c.State) { $proto = 'UDP' }
         $state = ''
         if ($proto -eq 'TCP') { $state = [string]$c.State }
         [void]$sb.Append("  $proto $($c.LocalAddress):$($c.LocalPort) $state pid=$procId ($pname)`n")
@@ -2183,7 +2300,18 @@ function Invoke-ToolStats($toolArgs) {
     foreach ($f in $files) {
         $day = $f.BaseName
         $dayCalls = 0; $dayChars = 0
-        foreach ($ln in @((Read-FileTextSmart $f.FullName) -split "`n")) {
+        # P3-2: the ledger writer holds a short append handle on the same jsonl;
+        # retry the read briefly (3 attempts, 50 ms apart) instead of failing
+        # the whole stats call with 'being used by another process'.
+        $ledgerText = $null
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            try { $ledgerText = Read-FileTextSmart $f.FullName; break }
+            catch [System.IO.IOException] {
+                if ($attempt -ge 2) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        foreach ($ln in @($ledgerText -split "`n")) {
             if ($ln.Trim() -eq '') { continue }
             try { $r = ConvertFrom-Json $ln } catch { continue }
             $totalCalls++; $dayCalls++
@@ -2257,10 +2385,10 @@ $script:Tools = @(
     },
     @{
         name        = 'run'
-        description = 'PREFERRED over native Bash for one-shot commands. Native Bash ONLY for background tasks, commands that may exceed 25s, or interactive/proprietary-panel operations. Run a command with a timeout and capped output (long line-shaped output: head + line-number-sampled middle + tail; otherwise head+tail). shell=cmd by default (matches the session shell); shell=powershell (Windows PowerShell 5.1), shell=pwsh (PowerShell 7, if installed) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
+        description = 'PREFERRED over native Bash for one-shot commands. Native Bash ONLY for background tasks, commands that may exceed 25s, or interactive/proprietary-panel operations. Run a command with a timeout and capped output (long line-shaped output: head + line-number-sampled middle + tail; otherwise head+tail). shell=cmd by default (matches the session shell); shell=powershell (uses powershell.exe on PATH, which on this machine may be a pwsh7 alias; not fixed to Windows PowerShell 5.1), shell=pwsh (PowerShell 7) and shell=bash (Git Bash, if installed) run via temp scripts. smart:true compresses known command families rtk-style (tests -> failures only, git, installs; full output kept in a temp file). Dangerous commands (rm -rf, del /s, git reset --hard...) are refused unless confirm:true. Secrets (API keys, tokens, JWTs) are masked as [REDACTED:*] unless raw:true.'
         inputSchema = Build-InputSchema -Required @('command') -Props ([ordered]@{
                 'command'     = [ordered]@{ type = 'string'; description = 'The command to run.' }
-                'shell'       = [ordered]@{ type = 'string'; description = 'auto (cmd) | cmd | powershell (Windows PowerShell 5.1) | pwsh (PowerShell 7) | bash. Default auto=cmd.' }
+                'shell'       = [ordered]@{ type = 'string'; description = 'auto (cmd) | cmd | powershell (powershell.exe on PATH, may be a pwsh7 alias) | pwsh (PowerShell 7) | bash. Default auto=cmd.' }
                 'timeout_sec' = [ordered]@{ type = 'number'; description = 'Kill the process after N seconds, 1-600. Default 60.' }
                 'max_chars'   = [ordered]@{ type = 'number'; description = 'Output char budget. Default 6000.' }
                 'cwd'         = [ordered]@{ type = 'string'; description = 'Working directory. Default: session cwd.' }
@@ -2334,7 +2462,7 @@ $script:Tools = @(
     },
     @{
         name        = 'write'
-        description = 'Create a new file (or overwrite with overwrite:true) with explicit encoding (utf8 default, utf8-bom/utf16/gb18030). .ps1/.psm1 default to utf8-bom so PS 5.1 parses non-ASCII scripts correctly. Creates parent directories automatically. Complements edit, which only modifies existing files.'
+        description = 'Create a new file (or overwrite with overwrite:true) with explicit encoding (utf8 default, utf8-bom/utf16/gb18030). .ps1/.psm1 default to utf8-bom so non-ASCII scripts survive Windows PowerShell 5.1. Creates parent directories automatically. Complements edit, which only modifies existing files.'
         inputSchema = Build-InputSchema -Required @('path', 'content') -Props ([ordered]@{
                 'path'      = [ordered]@{ type = 'string'; description = 'File to create. Parent dirs are created as needed.' }
                 'content'   = [ordered]@{ type = 'string'; description = 'Full file content. Max 200000 chars.' }
@@ -2392,12 +2520,17 @@ $script:Tools = @(
     }
 )
 
+function Get-VisibleTools {
+    if ($script:DenyTools.Count -eq 0) { return @($script:Tools) }
+    return @($script:Tools | Where-Object { $script:DenyTools -notcontains $_.name })
+}
+
 function Get-ToolsJson {
     # P4: in read-only mode the write-capable tools carry an explicit mark so the
     # refusal is visible on tools/list, not only per call.
     $roMark = @('edit', 'write', 'replace', 'notes')
     $arr = @()
-    foreach ($t in $script:Tools) {
+    foreach ($t in (Get-VisibleTools)) {
         $desc = [string]$t.description
         if ($script:ReadOnly -and ($roMark -contains $t.name)) { $desc = '[READ-ONLY MODE: file writes refused here; run still executes commands (danger gate active), port kill still stops processes] ' + $desc }
         $arr += [ordered]@{
@@ -2576,9 +2709,72 @@ if ($script:PackEnabled) {
     }
 }
 
+if ($script:PackEnabled -and $script:CatalogEnabled) {
+    $script:Tools += @{
+        name        = 'tool_catalog'
+        description = 'OPT-IN meta tool (ZOPS_PACK=1 and ZOPS_TOOL_CATALOG=1). Compact catalog of visible tools: name plus a short signature/description, with optional keyword filtering. Call this instead of full tools/list to save tokens.'
+        inputSchema = Build-InputSchema -Props ([ordered]@{
+                'query' = [ordered]@{ type = 'string'; description = 'Optional keyword filter (matches tool name or description, case-insensitive).' }
+            })
+    }
+}
+
+function Invoke-ToolCatalog($toolArgs) {
+    $q = (Get-ArgString $toolArgs 'query').ToLowerInvariant()
+    $lines = @()
+    foreach ($t in (Get-VisibleTools)) {
+        if ($t.name -eq 'tool_catalog') { continue }
+        $desc = ([string]$t.description) -replace '\s+', ' '
+        if ($desc.Length -gt 160) { $desc = $desc.Substring(0, 160) }
+        $props = @($t.inputSchema.properties.Keys | Sort-Object)
+        $sig = $t.name + '(' + ($props -join ', ') + ')'
+        if ($q -eq '' -or $sig.ToLowerInvariant().Contains($q) -or $desc.ToLowerInvariant().Contains($q)) {
+            $lines += ($sig + ' - ' + $desc)
+        }
+    }
+    return ('[zops:tool_catalog] ' + $lines.Count + ' tool(s)' + "`n" + ($lines -join "`n"))
+}
+
 # ---------- dispatch ----------
-function Send-Response([object]$id, [object]$result) {
+function Send-Line([string]$line) {
+    # All Send-Line calls run on the main thread; stdout is serialized.
+    $script:StdOut.WriteLine($line)
+}
+
+function Send-ResponseRaw([object]$id, [object]$result) {
     $body = ConvertTo-JsonText $result
+    if ($script:MaxOutputChars -gt 0 -and $body.Length -gt $script:MaxOutputChars) {
+        $body = ConvertTo-JsonText ([ordered]@{ part = $body.Substring(0, $script:MaxOutputChars); truncated = $true; omitted_chars = ($body.Length - $script:MaxOutputChars); limit = $script:MaxOutputChars })
+    }
+    Send-Line ('{"jsonrpc":"2.0","id":' + (ConvertTo-JsonText $id) + ',"result":' + $body + '}')
+}
+
+function Flush-ZopsResponses {
+    while ($true) {
+        $buf = $null
+        if (-not $global:ZopsResponseBuffer.TryRemove([string]$global:ZopsNextResponse, [ref]$buf)) { break }
+        Send-ResponseRaw $buf.Id $buf.Result
+        $global:ZopsNextResponse++
+    }
+}
+
+function Send-Response([object]$id, [object]$result) {
+    $seq = $global:ZopsEmitSeq
+    if ($seq -lt 1) { Send-ResponseRaw $id $result; return }
+    if ($seq -eq $global:ZopsNextResponse) {
+        Send-ResponseRaw $id $result
+        $global:ZopsNextResponse++
+        Flush-ZopsResponses
+    } else {
+        [void]$global:ZopsResponseBuffer.TryAdd([string]$seq, [pscustomobject]@{ Id = $id; Result = $result })
+    }
+}
+
+function Send-ResponseUnused([object]$id, [object]$result) {
+    $body = ConvertTo-JsonText $result
+    if ($script:MaxOutputChars -gt 0 -and $body.Length -gt $script:MaxOutputChars) {
+        $body = ConvertTo-JsonText ([ordered]@{ part = $body.Substring(0, $script:MaxOutputChars); truncated = $true; omitted_chars = ($body.Length - $script:MaxOutputChars); limit = $script:MaxOutputChars })
+    }
     # ConvertTo-JsonText handles numbers, strings (quoted) and null - the spec
     # allows string ids, ConvertTo-JsonNumber would emit them unquoted (invalid JSON)
     $script:StdOut.WriteLine('{"jsonrpc":"2.0","id":' + (ConvertTo-JsonText $id) + ',"result":' + $body + '}')
@@ -2590,6 +2786,11 @@ function Send-Error([object]$id, [int]$code, [string]$message) {
 }
 
 function Invoke-ToolCall([string]$toolName, $toolArgs) {
+    if ($script:DenyTools -contains $toolName) { throw "zops: tool '$toolName' is disabled by ZOPS_DENY_TOOLS" }
+    if ($toolName -eq 'tool_catalog') {
+        if (-not ($script:PackEnabled -and $script:CatalogEnabled)) { throw 'tool_catalog is disabled (opt in with ZOPS_PACK=1 and ZOPS_TOOL_CATALOG=1)' }
+        return (Invoke-ToolCatalog $toolArgs)
+    }
     switch ($toolName) {
         'read' { return (Invoke-ToolRead $toolArgs) }
         'grep' { return (Invoke-ToolGrep $toolArgs) }
@@ -2622,6 +2823,99 @@ try {
         Remove-Item -Force -ErrorAction SilentlyContinue
 } catch {}
 
+# ---------- T4: concurrent tools/call + cancellation ----------
+function Stop-ZopsProcessTree([object]$proc) {
+    if ($null -eq $proc) { return }
+    try {
+        $tk = New-Object System.Diagnostics.ProcessStartInfo
+        $tk.FileName = 'taskkill'
+        $tk.Arguments = "/PID $($proc.Id) /T /F"
+        $tk.UseShellExecute = $false
+        $tk.CreateNoWindow = $true
+        $tkProc = [System.Diagnostics.Process]::Start($tk)
+        try { [void]$tkProc.WaitForExit(3000) } finally { try { $tkProc.Dispose() } catch {} }
+    } catch {}
+    try { $proc.Kill() } catch {}
+}
+
+function Invoke-ToolCallJob([string]$reqKey, [string]$toolName, $toolArgs) {
+    if ($global:ZopsCancelledIds.ContainsKey($reqKey)) { return $null }
+    # Runspace-local req key: each worker passes its own key into Invoke-ToolRun
+    # without mutating shared state (no cross-request cancellation collision).
+    Set-Variable -Scope 1 -Name ZopsRunReqKey -Value $(if ($toolName -eq 'run') { $reqKey } else { '' })
+    try { return (Invoke-ToolCall $toolName $toolArgs) } catch { return "ERROR: $($_.Exception.Message)" }
+}
+
+function Start-ZopsCallJob([string]$reqKey, [object]$id, [string]$toolName, $toolArgs, [int]$seq) {
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $global:ZopsRunspacePool
+    [void]$ps.AddScript({ param($k, $n, $a) Invoke-ToolCallJob $k $n $a })
+    [void]$ps.AddArgument($reqKey)
+    [void]$ps.AddArgument($toolName)
+    [void]$ps.AddArgument($toolArgs)
+    $job = [pscustomobject]@{ Ps = $ps; Handle = $ps.BeginInvoke(); Id = $id; Key = $reqKey; Tool = $toolName; Seq = $seq; Finished = $false }
+    if (-not $global:ZopsActiveJobs.TryAdd($reqKey, $job)) {
+        try { $ps.Dispose() } catch {}
+        return
+    }
+    if ($global:ZopsCancelledIds.ContainsKey($reqKey)) { Cancel-ZopsCallJob $reqKey }
+}
+
+function Finish-ZopsCallJob($job) {
+    $job.Finished = $true
+    [void]$global:ZopsActiveJobs.TryRemove($job.Key, [ref]$null)
+    $text = $null
+    try { $text = $job.Ps.EndInvoke($job.Handle) } catch {}
+    try { $job.Ps.Dispose() } catch {}
+    [void]$global:ZopsCancelledChildProcs.TryRemove($job.Key, [ref]$null)
+    $global:ZopsEmitSeq = $job.Seq
+    if ($global:ZopsCancelledIds.ContainsKey($job.Key)) {
+        [void]$global:ZopsCancelledIds.TryRemove($job.Key, [ref]$null)
+        Send-Response $job.Id ([ordered]@{ content = @([ordered]@{ type = 'text'; text = 'ERROR: request cancelled' }); isError = $true })
+        return
+    }
+    if ($null -eq $text) {
+        Send-Response $job.Id ([ordered]@{ content = @([ordered]@{ type = 'text'; text = 'ERROR: request cancelled or no output' }); isError = $true })
+        return
+    }
+    $text = [string]$text
+    try { Write-ZopsLedger $job.Tool $text.Length 0 } catch {}
+    $isErr = $text.StartsWith('ERROR: ')
+    if ($job.Tool -eq 'run' -and $text -match '(?m)^exit_code\s*:\s*(\d+)') { $isErr = ([int]$Matches[1] -ne 0) }
+    Send-Response $job.Id ([ordered]@{ content = @([ordered]@{ type = 'text'; text = $text }); isError = $isErr })
+}
+
+function Cancel-ZopsCallJob([string]$reqKey) {
+    $job = $null
+    if (-not $global:ZopsActiveJobs.TryGetValue($reqKey, [ref]$job)) { return }
+    if ($job.Finished) { return }
+    try { $job.Ps.BeginStop($null, $null) } catch {}
+    $bag = $null
+    if ($global:ZopsCancelledChildProcs.TryGetValue($reqKey, [ref]$bag)) {
+        foreach ($p in @($bag)) { Stop-ZopsProcessTree $p }
+    }
+}
+
+function Handle-ZopsNotification([object]$msg) {
+    $method = ''
+    try { $method = [string]$msg.method } catch {}
+    if ($method -ne 'notifications/cancelled') { return }
+    $reqId = $null
+    try {
+        $p = $msg.params.PSObject.Properties['requestId']
+        if ($p) { $reqId = $p.Value }
+    } catch {}
+    if ($null -eq $reqId) { return }
+    $key = [string]$reqId
+    [void]$global:ZopsCancelledIds.TryAdd($key, $true)
+    Cancel-ZopsCallJob $key
+}
+
+function Pump-ZopsJobs {
+    $ready = @($global:ZopsActiveJobs.Values | Where-Object { (-not $_.Finished) -and $_.Handle.IsCompleted } | Sort-Object Seq)
+    foreach ($j in $ready) { Finish-ZopsCallJob $j }
+}
+
 # Make our stdio handles non-inheritable: when a `run` child is killed, orphaned
 # grandchildren would otherwise hold the MCP transport file open and block the host.
 try {
@@ -2631,57 +2925,70 @@ try {
     foreach ($h in @(-11, -10, -12)) { [void][ZopsNative]::SetHandleInformation([ZopsNative]::GetStdHandle($h), 1, 0) }  # clear HANDLE_FLAG_INHERIT
 } catch {}
 
+$global:ZopsIss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+foreach ($cmd in (Get-Command -CommandType Function)) {
+    try { $global:ZopsIss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($cmd.Name, $cmd.Definition)) } catch {}
+}
+foreach ($g in (Get-Variable)) {
+    if ($g.Name -match '^(ServerName|DefaultProtocol|Max|DenyTools|CatalogEnabled|dedupCache|ReadOnly|StdIn|StdOut|ReJsonEscape|TreeCount|SecretRules|DangerPatterns|Tools|PackEnabled|Concurrency|ActiveJobs|CancelledIds|CancelledChildProcs|RunspacePool|RunReqKey|StdOutLock|Iss|ResponseBuffer|CallSeq|NextResponse|EmitSeq)') {
+        try { $global:ZopsIss.Variables.Add([System.Management.Automation.Runspaces.SessionStateVariableEntry]::new($g.Name, $g.Value, '')) } catch {}
+    }
+}
+$global:ZopsRunspacePool = [runspacefactory]::CreateRunspacePool(1, $global:ZopsConcurrency, $global:ZopsIss, $Host)
+$global:ZopsRunspacePool.Open()
+$global:ZopsEmitSeq = 0
+$script:StdInAsync = $script:StdIn.ReadLineAsync()
+
 while ($true) {
-    $line = $script:StdIn.ReadLine()
-    if ($null -eq $line) { break }
-    if ($line.Trim() -eq '') { continue }
+    if ($script:StdInAsync.IsCompleted) {
+        $line = $script:StdInAsync.GetAwaiter().GetResult()
+        if ($null -eq $line) { break }
+        $script:StdInAsync = $script:StdIn.ReadLineAsync()
 
-    $msg = $null
-    try { $msg = ConvertFrom-Json $line } catch {
-        # JSON-RPC: unparseable request must still get a parse error reply
-        $script:StdOut.WriteLine('{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}')
-        continue
-    }
-    # P3-5 (round7): a JSON-RPC batch array got no reply at all (its id lookup
-    # failed and it fell through the notification path). MCP never sends batches -
-    # answer with the spec's invalid-request error instead of silence.
-    if ($msg -is [System.Array]) {
-        $script:StdOut.WriteLine('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: batch arrays are not supported"}}')
-        continue
-    }
+        if ($line.Trim() -eq '') { continue }
+        if ($script:MaxInputLineChars -gt 0 -and $line.Length -gt $script:MaxInputLineChars) {
+            Send-Line '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"input line too long (limit ' + $script:MaxInputLineChars + ' chars)"}}'
+            continue
+        }
 
-    $hasId = $false
-    $id = 0
-    try {
-        $idProp = $msg.PSObject.Properties['id']
-        if ($idProp -and $null -ne $idProp.Value) { $id = $idProp.Value; $hasId = $true }
-    } catch {}
-    $method = ''
-    try { $method = [string]$msg.method } catch {}
-
-    if (-not $hasId) { continue }
-
-    switch ($method) {
-        'initialize' {
-            $proto = $script:DefaultProtocol
-            try {
-                $pv = $msg.params.PSObject.Properties['protocolVersion']
-                if ($pv -and $pv.Value) { $proto = [string]$pv.Value }
-            } catch {}
-            $result = [ordered]@{
-                protocolVersion = $proto
-                capabilities    = [ordered]@{ tools = [ordered]@{} }
-                serverInfo      = [ordered]@{ name = $script:ServerName; version = $script:ServerVersion }
+        $msg = $null
+        if ($script:MaxJsonDepth -gt 0) {
+            try { $msg = ConvertFrom-Json $line -NoEnumerate -Depth $script:MaxJsonDepth } catch {
+                if ($_.Exception.Message -match 'MaxDepth') {
+                    Send-Line '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"JSON nesting too deep (max depth ' + $script:MaxJsonDepth + ')"}}'
+                } else {
+                    Send-Line '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}'
+                }
+                continue
             }
-            Send-Response $id $result
+        } else {
+            try { $msg = ConvertFrom-Json $line -NoEnumerate } catch {
+                Send-Line '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}'
+                continue
+            }
         }
-        'ping' {
-            Send-Response $id ([ordered]@{})
+        if ($msg -is [System.Array]) {
+            Send-Line '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: batch arrays are not supported"}}'
+            continue
         }
-        'tools/list' {
-            Send-Response $id (Get-ToolsJson)
+
+        $hasId = $false
+        $id = 0
+        try {
+            $idProp = $msg.PSObject.Properties['id']
+            if ($idProp -and $null -ne $idProp.Value) { $id = $idProp.Value; $hasId = $true }
+        } catch {}
+        $method = ''
+        try { $method = [string]$msg.method } catch {}
+
+        if (-not $hasId) {
+            Handle-ZopsNotification $msg
+            continue
         }
-        'tools/call' {
+
+        $seq = [System.Threading.Interlocked]::Increment([ref]$global:ZopsCallSeq)
+        $reqKey = [string]$id
+        if ($method -eq 'tools/call') {
             $toolName = ''
             $toolArgs = $null
             try {
@@ -2690,27 +2997,37 @@ while ($true) {
                 if ($aProp) { $toolArgs = $aProp.Value }
             } catch {}
             if ($null -eq $toolArgs) { $toolArgs = New-Object psobject }
-            try {
-                $t0 = [System.Diagnostics.Stopwatch]::StartNew()
-                $text = Invoke-ToolCall $toolName $toolArgs
-                $t0.Stop()
-                Write-ZopsLedger $toolName ([string]$text).Length $t0.Elapsed.TotalMilliseconds
-                $result = [ordered]@{
-                    content = @([ordered]@{ type = 'text'; text = [string]$text })
-                    isError = $false
+            Start-ZopsCallJob $reqKey $id $toolName $toolArgs $seq
+        } else {
+            $global:ZopsEmitSeq = $seq
+            switch ($method) {
+                'initialize' {
+                    $proto = $script:DefaultProtocol
+                    try {
+                        $pv = $msg.params.PSObject.Properties['protocolVersion']
+                        if ($pv -and $pv.Value) { $proto = [string]$pv.Value }
+                    } catch {}
+                    Send-Response $id ([ordered]@{
+                        protocolVersion = $proto
+                        capabilities    = [ordered]@{ tools = [ordered]@{} }
+                        serverInfo      = [ordered]@{ name = $script:ServerName; version = $script:ServerVersion }
+                    })
                 }
-                Send-Response $id $result
-            } catch {
-                $result = [ordered]@{
-                    content = @([ordered]@{ type = 'text'; text = ('ERROR: ' + $_.Exception.Message) })
-                    isError = $true
-                }
-                Send-Response $id $result
+                'ping' { Send-Response $id ([ordered]@{}) }
+                'tools/list' { Send-Response $id (Get-ToolsJson) }
+                default { Send-Error $id -32601 "method not found: $method" }
             }
         }
-        default {
-            Send-Error $id -32601 "method not found: $method"
-        }
+        continue
     }
+    Pump-ZopsJobs
+    Start-Sleep -Milliseconds 5
 }
+# EOF reached: drain in-flight requests before exiting.
+while ($global:ZopsActiveJobs.Count -gt 0) {
+    Pump-ZopsJobs
+    if ($global:ZopsActiveJobs.Count -gt 0) { Start-Sleep -Milliseconds 5 }
+}
+Flush-ZopsResponses
+try { $global:ZopsRunspacePool.Close(); $global:ZopsRunspacePool.Dispose() } catch {}
 exit 0

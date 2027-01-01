@@ -7,8 +7,8 @@
 ## 环境要求
 
 - Windows 10/11
-- PowerShell 5.1（系统自带）——其他什么都不用装
-- 可选：Git（更好的 diff）、PowerShell 7、任意 Node 运行时——全部自动探测，缺了不影响
+- PowerShell 7（`pwsh`）——必需
+- 可选：Git（更好的 diff）、任意 Node 运行时——全部自动探测，缺了不影响
 
 ## 安装
 
@@ -43,7 +43,7 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `glob` | 文件名 glob 枚举（`**/*.ps1`、`src/**/*.ts`）：平铺路径列表，按修改时间倒序 |
 | `run` | Shell 执行（cmd/PowerShell/pwsh/bash）：输出封顶（长输出中段带行号采样）、超时杀进程树、可选 rtk 式 `smart` 压缩、危险命令门禁、密钥遮蔽、90 秒跨轮判重（`force` 绕过） |
 | `edit` | 原子查找替换，`expected_count` 防呆——0 命中或次数不符直接报错不落盘 |
-| `write` | 新建文件，显式编码（补 `edit` 只能改已有文件的空缺）；`.ps1`/`.psm1` 默认 utf8-bom，PS 5.1 才能正确解析非 ASCII 脚本 |
+| `write` | 新建文件，显式编码（补 `edit` 只能改已有文件的空缺）；`.ps1`/`.psm1` 默认 utf8-bom，非 ASCII 脚本在 Windows PowerShell 5.1 下也能正确解析 |
 | `diff` | 双文件对比，git 优先，无 git 走粗粒度回退，输出封顶 |
 | `outline` | 代码骨架：def/class/fn/interface 按语言识别，单文件或目录 |
 | `status` | 一次拿全：git 状态、文件总量、最大文件、大日志、磁盘 |
@@ -81,6 +81,12 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 | `ZOPS_DISABLE_GIT` | 置 1 强制走无 git 回退路径（粗粒度 diff 等）。 |
 | `ZOPS_READONLY` | 置 1/true/yes/on：写文件类工具（edit、write、replace 的 apply:true、notes 的 set/delete/clear）一律以只读错误拒绝且零落盘；其余值/未设 = 完整模式。只读模式下 tools/list 会给这 4 个工具加标记。口径注：`run` 仍执行命令（危险命令门照常生效），`port` kill 仍终止进程。 |
 | `ZOPS_PACK` | server 启动前置 1/true/yes/on 才注册可选 `pack` 工具（此时 18 个工具）。默认关。 |
+| `ZOPS_TOOL_CATALOG` | 配合 `ZOPS_PACK=1`，置 1/true/yes/on 注册可选元工具 `tool_catalog`（名称 + 简短签名/描述，支持 `query` 关键词过滤）。默认关。 |
+| `ZOPS_DENY_TOOLS` | 逗号分隔的工具名，从 `tools/list` 隐藏并在 `tools/call` 拒绝，如 `run,port`。默认不设（17 个全可见）。 |
+| `ZOPS_MAX_OUTPUT` | 单条响应 `part` 的字符上限；超限返回 `{part, truncated, omitted_chars, limit}`。仅限制 `part` 字符数，整条 JSON 行含转义与包装字段开销可能略超上限。默认 0（不限制）。 |
+| `ZOPS_MAX_INPUT_LINE` | 单行 stdin 字符上限；超限返回 `-32600` 结构化错误且会话继续。默认 0（不限制）。 |
+| `ZOPS_MAX_JSON_DEPTH` | `ConvertFrom-Json` 最大嵌套深度；超深行返回 `-32600`、语法错误返回 `-32700`，会话继续。默认 0（PowerShell 默认）。 |
+| `ZOPS_CONCURRENCY` | `tools/call` 最大并发 worker 数（1-16），默认 1。响应按请求顺序输出；`notifications/cancelled` 带 `requestId` 可停止在途调用并杀掉子进程树。 |
 
 ## 限制
 
@@ -91,15 +97,15 @@ C:\Users\<你>\.zcode\cli\plugins\cache\<marketplace>\zops\<version>\
 - 开头字节命中已知二进制签名（MZ/PK/GIF/RIFF/PDF/gzip/7z/ELF/JPEG/PNG）的文本文件会被 `grep`/`replace` 当二进制跳过
 - `replace` 的模式按 UTF-16 码元匹配——星形字符（emoji、CJK 扩展 B）是两个码元，`\S` 这类宽模式会替换成两个字符；要整字符替换请用字面代理对
 - `run`/`grep` 对 90 秒内字节级相同的大输出（≥1024 字符）返回指向先前结果的 stub；`force: true` 绕过。判重表存于 server 进程内——live 会话跨轮生效，独立的 stdio 调用天然不触发
+- **核心仅用标准库**：`mcp/server.ps1` 零外部模块/包依赖，JSON、编码、正则、文件系统与进程处理全部来自 PowerShell 7 / .NET 基础类库。例外是刻意调用系统内置 exe 或平台 API 的工具：`run`（shell）、`port`（Get-NetTCPConnection/Get-NetUDPConnection/Get-Process/Stop-Process）、`diff`（git）、`status`（git + .NET DriveInfo 磁盘信息）、`doctor`（shell/工具探测）、`http`（.NET HttpWebRequest），以及 kernel32 P/Invoke（SetHandleInformation）与 .NET DriveInfo。运行时不下载、不安装任何东西
 
 ## 测试
 
 ```powershell
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_ps51.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File tests\test_stdio.ps1
 ```
 
-174 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返 + 只读门禁 + 可选 pack + README/tools-list 防漂移断言），文件重定向驱动真实 server 进程，确定性、无交互管道。`test_ps51.ps1` 是 PS 5.1 守门：真 5.1 解析器校验、PS7 专属语法黑名单扫描、以及用真 5.1 引擎跑全量套件（子 powershell 路径可用 `ZOPS_TEST_PSEXE` 覆盖）。
+227 项 stdio JSON-RPC 端到端断言（17 个工具 + 错误路径 + 编码往返 + 只读门禁 + 可选 pack + README/tools-list 防漂移断言），文件重定向驱动真实 server 进程，确定性、无交互管道。这是唯一测试套件；已退役的 PS 5.1 门禁脚本归档在 `archive/ps51/test_ps51.ps1`，仅供查阅，不再属于当前基线。
 
 ## 致谢
 
